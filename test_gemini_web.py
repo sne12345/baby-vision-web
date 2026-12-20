@@ -40,6 +40,10 @@ ENV_EXAMPLE_PATH = ROOT / ".env.example"
 README_PATH = ROOT / "README_DEPLOY.md"
 HELPER_PATH = ROOT / "test_one_photo.py"
 
+# 테스트 전용 가짜 가족 비밀번호·가짜 DB 주소 (실제 값 아님 — 운영 환경변수는 Vercel 대시보드에만)
+TEST_PASSCODE = "test-family-passcode-123"
+TEST_DB_URL = "postgresql://bvuser:not-a-real-secret@ep-test.neon.tech/neondb?sslmode=require"
+
 
 def _load_module(name, path):
     spec = importlib.util.spec_from_file_location(name, str(path))
@@ -53,11 +57,40 @@ analyze = _load_module("bvweb_analyze", API_PATH)
 
 @contextlib.contextmanager
 def clean_env(**extra):
-    """GEMINI_API_KEY·GEMINI_MODEL을 지운 환경을 만들고 필요하면 덮어쓴다."""
-    env = {k: v for k, v in os.environ.items() if k not in ("GEMINI_API_KEY", "GEMINI_MODEL")}
+    """GEMINI_API_KEY·GEMINI_MODEL·APP_PASSCODE·DB 환경변수를 지운 환경을 만들고 필요하면 덮어쓴다."""
+    cleared = (
+        "GEMINI_API_KEY", "GEMINI_MODEL", "APP_PASSCODE",
+        "DATABASE_URL", "POSTGRES_URL", "POSTGRES_URL_NON_POOLING", "DATABASE_URL_UNPOOLED",
+    )
+    env = {k: v for k, v in os.environ.items() if k not in cleared}
     env.update(extra)
     with mock.patch.dict(os.environ, env, clear=True):
         yield
+
+
+class AuthedClient:
+    """Flask test_client 래퍼 — 모든 요청에 가족 세션 토큰(X-App-Token)을 붙인다."""
+
+    def __init__(self, client, token=TEST_PASSCODE):
+        self._client = client
+        self._token = analyze.create_session_token(token)
+
+    def _headers(self, kwargs):
+        h = dict(kwargs.pop("headers", None) or {})
+        h.setdefault("X-App-Token", self._token)
+        return h
+
+    def get(self, path, **kw):
+        return self._client.get(path, headers=self._headers(kw), **kw)
+
+    def post(self, path, **kw):
+        return self._client.post(path, headers=self._headers(kw), **kw)
+
+    def put(self, path, **kw):
+        return self._client.put(path, headers=self._headers(kw), **kw)
+
+    def delete(self, path, **kw):
+        return self._client.delete(path, headers=self._headers(kw), **kw)
 
 
 # 아주 작은 가짜 JPEG / PNG 바이트 (매직 넘버 검사용)
@@ -663,9 +696,13 @@ class GeminiCallTests(unittest.TestCase):
 
         client = analyze.app.test_client()
         fake2 = FakePost(gemini_ok(json.dumps(img2425_raw(), ensure_ascii=False)))
-        with clean_env(GEMINI_API_KEY="img-route-key-555"):
+        with clean_env(GEMINI_API_KEY="img-route-key-555", APP_PASSCODE=TEST_PASSCODE):
             with mock.patch.object(analyze.requests, "post", fake2):
-                res = client.post("/api/analyze", json={"category": "ultrasound", "image": data_url(TINY_JPEG)})
+                res = client.post(
+                    "/api/analyze",
+                    json={"category": "ultrasound", "image": data_url(TINY_JPEG)},
+                    headers={"X-App-Token": analyze.create_session_token(TEST_PASSCODE)},
+                )
         self.assertEqual(res.status_code, 200)
         data = res.get_json()
         self.assertEqual(data["fetal_hr_bpm"], 159)
@@ -779,14 +816,27 @@ class GeminiCallTests(unittest.TestCase):
 class FlaskRouteTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.client = analyze.app.test_client()
+        # 가족 비밀번호(APP_PASSCODE) 잠금이 생겨서 라우트 테스트는 인증 토큰을 붙여 호출한다.
+        cls.client = AuthedClient(analyze.app.test_client())
 
     def test_health_without_key(self):
         with clean_env():
             res = self.client.get("/api/health")
             self.assertEqual(res.status_code, 200)
             data = res.get_json()
-            self.assertEqual(data, {"ok": True, "configured": False, "provider": "google_gemini", "model": "gemini-2.5-flash"})
+            self.assertEqual(
+                data,
+                {
+                    "ok": True,
+                    "configured": False,
+                    "provider": "google_gemini",
+                    "model": "gemini-2.5-flash",
+                    "db_configured": False,
+                    "db_connected": False,
+                    "auth_required": True,
+                    "passcode_configured": False,
+                },
+            )
             self.assertEqual(res.headers.get("Cache-Control"), "no-store")
 
     def test_health_with_key_never_exposes_key(self):
@@ -805,7 +855,7 @@ class FlaskRouteTests(unittest.TestCase):
                 self.assertIn("configured", res.get_json())
 
     def test_analyze_without_key_returns_503_korean_guide(self):
-        with clean_env():
+        with clean_env(APP_PASSCODE=TEST_PASSCODE):
             res = self.client.post("/api/analyze", json={"category": "ultrasound", "image": data_url(TINY_JPEG)})
             self.assertEqual(res.status_code, 503)
             data = res.get_json()
@@ -814,30 +864,34 @@ class FlaskRouteTests(unittest.TestCase):
             self.assertIn("기록은 직접 입력해 저장할 수 있어요", data["error"])
 
     def test_analyze_rejects_non_json_body(self):
-        res = self.client.post("/api/analyze", data="not json", content_type="text/plain")
+        with clean_env(APP_PASSCODE=TEST_PASSCODE):
+            res = self.client.post("/api/analyze", data="not json", content_type="text/plain")
         self.assertEqual(res.status_code, 400)
         self.assertEqual(res.get_json()["code"], "invalid_json")
 
     def test_analyze_invalid_category_route(self):
-        res = self.client.post("/api/analyze", json={"category": "nope", "image": data_url(TINY_JPEG)})
+        with clean_env(APP_PASSCODE=TEST_PASSCODE):
+            res = self.client.post("/api/analyze", json={"category": "nope", "image": data_url(TINY_JPEG)})
         self.assertEqual(res.status_code, 400)
         self.assertEqual(res.get_json()["code"], "invalid_category")
 
     def test_analyze_oversized_image_route(self):
         big = TINY_JPEG + b"\x00" * (analyze.MAX_IMAGE_BYTES + 10)
-        res = self.client.post("/api/analyze", json={"category": "feed", "image": data_url(big)})
+        with clean_env(APP_PASSCODE=TEST_PASSCODE):
+            res = self.client.post("/api/analyze", json={"category": "feed", "image": data_url(big)})
         self.assertEqual(res.status_code, 413)
         self.assertEqual(res.get_json()["code"], "image_too_large")
 
     def test_request_entity_too_large_route(self):
         body = b"{" + b" " * (analyze.MAX_BODY_BYTES + 64)
-        res = self.client.post("/api/analyze", data=body, content_type="application/json")
+        with clean_env(APP_PASSCODE=TEST_PASSCODE):
+            res = self.client.post("/api/analyze", data=body, content_type="application/json")
         self.assertEqual(res.status_code, 413)
         self.assertFalse(res.get_json()["ok"])
 
     def test_analyze_route_roundtrip_with_mock(self):
         fake = FakePost(gemini_ok(json.dumps(us_raw(), ensure_ascii=False)))
-        with clean_env(GEMINI_API_KEY="route-test-key-999"):
+        with clean_env(GEMINI_API_KEY="route-test-key-999", APP_PASSCODE=TEST_PASSCODE):
             with mock.patch.object(analyze.requests, "post", fake):
                 res = self.client.post("/api/analyze", json={"category": "ultrasound", "image": data_url(TINY_JPEG)})
         self.assertEqual(res.status_code, 200)
@@ -860,7 +914,7 @@ class FlaskRouteTests(unittest.TestCase):
 
     def test_analyze_route_mock_timeout_504(self):
         fake = FakePost(requests.Timeout("slow"))
-        with clean_env(GEMINI_API_KEY="route-test-key"):
+        with clean_env(GEMINI_API_KEY="route-test-key", APP_PASSCODE=TEST_PASSCODE):
             with mock.patch.object(analyze.requests, "post", fake):
                 res = self.client.post("/api/analyze", json={"category": "feed", "image": data_url(TINY_JPEG)})
         self.assertEqual(res.status_code, 504)
@@ -868,14 +922,14 @@ class FlaskRouteTests(unittest.TestCase):
 
     def test_analyze_route_mock_429(self):
         fake = FakePost(FakeResp(429, {"error": {"status": "RESOURCE_EXHAUSTED", "message": "quota"}}))
-        with clean_env(GEMINI_API_KEY="route-test-key"):
+        with clean_env(GEMINI_API_KEY="route-test-key", APP_PASSCODE=TEST_PASSCODE):
             with mock.patch.object(analyze.requests, "post", fake):
                 res = self.client.post("/api/analyze", json={"category": "feed", "image": data_url(TINY_JPEG)})
         self.assertEqual(res.status_code, 429)
         self.assertEqual(res.get_json()["code"], "rate_limited")
 
     def test_analyze_route_unexpected_exception_returns_500_json(self):
-        with clean_env(GEMINI_API_KEY="route-test-key"):
+        with clean_env(GEMINI_API_KEY="route-test-key", APP_PASSCODE=TEST_PASSCODE):
             with mock.patch.object(analyze, "analyze_payload", side_effect=RuntimeError("boom")):
                 res = self.client.post("/api/analyze", json={"category": "feed", "image": data_url(TINY_JPEG)})
         self.assertEqual(res.status_code, 500)
@@ -979,7 +1033,7 @@ class StaticBundleTests(unittest.TestCase):
     def test_bundle_files_exist(self):
         for p in (HTML_PATH, API_PATH, VERCEL_PATH, REQ_PATH, ENV_EXAMPLE_PATH, README_PATH, HELPER_PATH):
             self.assertTrue(p.exists(), msg=str(p))
-        self.assertLess(HTML_PATH.stat().st_size, 125_000)
+        self.assertLess(HTML_PATH.stat().st_size, 150_000)
 
     def test_document_head(self):
         self.assertEqual(self.tree.get("lang"), "ko")
@@ -1236,17 +1290,28 @@ class StaticBundleTests(unittest.TestCase):
         self.assertGreaterEqual(cfg["functions"]["api/analyze.py"]["maxDuration"], 16)
         rewrites = cfg.get("rewrites", [])
         self.assertTrue(any(r.get("source") == "/api/health" and r.get("destination") == "/api/analyze" for r in rewrites))
+        # 새 엔드포인트(/api/records·/api/settings·/api/auth/*)도 같은 Flask 함수로 들어오도록 /api/(.*) 리라이트
+        self.assertTrue(any(r.get("source") == "/api/(.*)" and r.get("destination") == "/api/analyze" for r in rewrites))
         self.assertNotRegex(VERCEL_PATH.read_text(encoding="utf-8"), "AI" + "za[0-9A-Za-z_-]{20,}")
 
     def test_requirements_and_readme(self):
         req = REQ_PATH.read_text(encoding="utf-8")
         self.assertRegex(req, r"(?im)^Flask")
         self.assertRegex(req, r"(?im)^requests")
+        self.assertRegex(req, r"(?im)^psycopg\[binary\]>=3\.[0-9]+,<4\s*$")
         readme = README_PATH.read_text(encoding="utf-8")
         for token in ("Vercel", "GEMINI_API_KEY", "Environment Variables", "Redeploy", "api/health",
                       "python3 api/analyze.py", "test_gemini_web", "test_one_photo.py", "GEMINI_MODEL",
-                      "fetal_hr_bpm", "Fetal HR", "심박수"):
+                      "fetal_hr_bpm", "Fetal HR", "심박수",
+                      "APP_PASSCODE", "Neon", "/api/auth/login", "/api/records", "/api/settings",
+                      "POSTGRES_URL", "DATABASE_URL", "passcode_not_configured"):
             self.assertIn(token, readme, msg=token)
+        # .env.example — 변수 이름만, 값은 비어 있음
+        env_text = ENV_EXAMPLE_PATH.read_text(encoding="utf-8")
+        for key in ("APP_PASSCODE=", "POSTGRES_URL=", "DATABASE_URL="):
+            self.assertRegex(env_text, r"(?m)^" + key + r"\s*$", msg=key)
+        # README에 실제 비밀번호·연결 문자열 완성본이 없다
+        self.assertNotRegex(readme, r"postgres(?:ql)?://[^\s`]*:[^\s`*]+@")
 
     def test_readme_vercel_quickstart_is_beginner_friendly(self):
         readme = README_PATH.read_text(encoding="utf-8")
@@ -1351,6 +1416,635 @@ class HelperScriptTests(unittest.TestCase):
         self.assertEqual(max(meta["sent"]), 1024)
         self.assertEqual(meta["original"], (2048, 1536))
         self.assertTrue(meta["compressed"])
+
+
+# ---------------------------------------------------------------------------
+# 8. 가족 비밀번호 인증 · 세션 토큰
+# ---------------------------------------------------------------------------
+
+
+class AuthAndTokenTests(unittest.TestCase):
+    def test_passcode_not_configured_locks_every_data_route(self):
+        client = analyze.app.test_client()
+        with clean_env():
+            calls = (
+                ("get", "/api/records", None),
+                ("post", "/api/records", {"id": "r_x", "category": "feed", "ts": "2026-12-20T10:00:00+09:00"}),
+                ("post", "/api/records/bulk", {"records": []}),
+                ("delete", "/api/records?id=r_x", None),
+                ("put", "/api/settings", {"base_edd": "2027-01-10"}),
+                ("post", "/api/auth/login", {"passcode": "anything"}),
+                ("post", "/api/analyze", {"category": "feed", "image": "x"}),
+            )
+            for method, path, body in calls:
+                fn = getattr(client, method)
+                res = fn(path, json=body) if body is not None else fn(path)
+                self.assertEqual(res.status_code, 503, msg=path)
+                data = res.get_json()
+                self.assertEqual(data["error"], "passcode_not_configured", msg=path)
+                self.assertEqual(data["code"], "passcode_not_configured", msg=path)
+                self.assertEqual(data["message"], "Vercel 환경변수에 APP_PASSCODE를 먼저 설정해 주세요.", msg=path)
+                self.assertFalse(data["ok"], msg=path)
+            # /api/auth/me 와 /api/health 는 잠겨 있어도 상태를 알려 준다
+            me = client.get("/api/auth/me").get_json()
+            self.assertEqual(me["authenticated"], False)
+            self.assertEqual(me["passcode_configured"], False)
+            self.assertEqual(me["auth_required"], True)
+            self.assertEqual(me["db_configured"], False)
+            health = client.get("/api/health").get_json()
+            self.assertEqual(health["ok"], True)
+            self.assertEqual(health["auth_required"], True)
+            self.assertEqual(health["passcode_configured"], False)
+
+    def test_health_reports_db_and_passcode_without_leaking_values(self):
+        with clean_env(APP_PASSCODE=TEST_PASSCODE, POSTGRES_URL=TEST_DB_URL):
+            client = analyze.app.test_client()
+            res = client.get("/api/health")
+            data = res.get_json()
+            self.assertEqual(data["passcode_configured"], True)
+            self.assertEqual(data["db_configured"], True)
+            self.assertEqual(data["db_connected"], False)  # psycopg 없이(db 미연결)도 200 으로 응답
+            self.assertEqual(data["auth_required"], True)
+            text = res.get_data(as_text=True)
+            self.assertNotIn(TEST_PASSCODE, text)
+            self.assertNotIn("not-a-real-secret", text)
+            self.assertNotIn("ep-test.neon.tech", text)
+
+    def test_login_success_wrong_and_cookie_flags(self):
+        with clean_env(APP_PASSCODE=TEST_PASSCODE):
+            client = analyze.app.test_client()
+            bad = client.post("/api/auth/login", json={"passcode": "wrong-passcode"})
+            self.assertEqual(bad.status_code, 401)
+            self.assertEqual(bad.get_json()["code"], "invalid_passcode")
+            self.assertIn("맞지 않아요", bad.get_json()["error"])
+            missing = client.post("/api/auth/login", json={"passcode": "   "})
+            self.assertEqual(missing.status_code, 400)
+            self.assertEqual(missing.get_json()["code"], "missing_passcode")
+            self.assertEqual(client.get("/api/auth/me").get_json()["authenticated"], False)
+
+            ok = client.post("/api/auth/login", json={"passcode": TEST_PASSCODE})
+            self.assertEqual(ok.status_code, 200)
+            data = ok.get_json()
+            self.assertTrue(data["ok"])
+            self.assertIsInstance(data["token"], str)
+            self.assertGreater(len(data["token"]), 20)
+            self.assertEqual(data["expires_in"], analyze.SESSION_TTL_SECONDS)
+            cookie = ok.headers.get("Set-Cookie") or ""
+            for part in ("bv_session=", "HttpOnly", "Secure", "SameSite=Lax", "Path=/"):
+                self.assertIn(part, cookie, msg=part)
+            self.assertNotIn(TEST_PASSCODE, json.dumps(data, ensure_ascii=False))
+            # 같은 클라이언트(쿠키 자동 전송)로 /api/auth/me → authenticated true
+            me = client.get("/api/auth/me").get_json()
+            self.assertEqual(me["authenticated"], True)
+            self.assertEqual(me["passcode_configured"], True)
+            # 헤더 토큰으로도 인증된다
+            c2 = analyze.app.test_client()
+            self.assertEqual(c2.get("/api/auth/me", headers={"X-App-Token": data["token"]}).get_json()["authenticated"], True)
+            self.assertEqual(c2.get("/api/auth/me", headers={"Authorization": "Bearer " + data["token"]}).get_json()["authenticated"], True)
+            # 로그아웃 → 쿠키 만료
+            out = client.post("/api/auth/logout")
+            self.assertEqual(out.status_code, 200)
+            self.assertTrue(out.get_json()["ok"])
+            clear_cookie = out.headers.get("Set-Cookie") or ""
+            self.assertIn("bv_session=;", clear_cookie)
+            self.assertIn("Max-Age=0", clear_cookie)
+            self.assertEqual(client.get("/api/auth/me").get_json()["authenticated"], False)
+
+    def test_unauthorized_when_passcode_set_but_no_valid_token(self):
+        with clean_env(APP_PASSCODE=TEST_PASSCODE, POSTGRES_URL=TEST_DB_URL):
+            client = analyze.app.test_client()
+            for method, path, body in (
+                ("get", "/api/records", None),
+                ("post", "/api/records", {"id": "r_x", "category": "feed"}),
+                ("post", "/api/records/bulk", {"records": []}),
+                ("delete", "/api/records?id=r_x", None),
+                ("put", "/api/settings", {"base_edd": "2027-01-10"}),
+                ("post", "/api/analyze", {"category": "feed", "image": "x"}),
+            ):
+                fn = getattr(client, method)
+                res = fn(path, json=body) if body is not None else fn(path)
+                self.assertEqual(res.status_code, 401, msg=path)
+                self.assertEqual(res.get_json()["code"], "unauthorized", msg=path)
+            # 위조·다른 비밀번호로 만든 토큰은 401
+            other = analyze.create_session_token("some-other-passcode")
+            res = client.get("/api/records", headers={"X-App-Token": other})
+            self.assertEqual(res.status_code, 401)
+            res = client.get("/api/records", headers={"Authorization": "Bearer not.a.token"})
+            self.assertEqual(res.status_code, 401)
+
+    def test_analyze_requires_auth_when_passcode_configured(self):
+        with clean_env(APP_PASSCODE=TEST_PASSCODE, GEMINI_API_KEY="gemini-route-test-key"):
+            client = analyze.app.test_client()
+            res = client.post("/api/analyze", json={"category": "feed", "image": data_url(TINY_JPEG)})
+            self.assertEqual(res.status_code, 401)
+            self.assertEqual(res.get_json()["code"], "unauthorized")
+            fake = FakePost(gemini_ok(json.dumps({"summary": "우윳빛이 보여요.", "confidence": "medium"}, ensure_ascii=False)))
+            token = analyze.create_session_token(TEST_PASSCODE)
+            with mock.patch.object(analyze.requests, "post", fake):
+                ok = client.post(
+                    "/api/analyze",
+                    json={"category": "feed", "image": data_url(TINY_JPEG)},
+                    headers={"X-App-Token": token},
+                )
+            self.assertEqual(ok.status_code, 200)
+            self.assertTrue(ok.get_json()["ok"])
+
+    def test_token_is_hmac_signed_expiring_and_passcode_bound(self):
+        tok = analyze.create_session_token("pass-a", now=1000, ttl=100)
+        self.assertIn(".", tok)
+        payload = analyze.verify_session_token(tok, passcode="pass-a", now=1050)
+        self.assertIsNotNone(payload)
+        self.assertEqual(payload["exp"], 1100)
+        self.assertEqual(payload["iat"], 1000)
+        # 만료
+        self.assertIsNone(analyze.verify_session_token(tok, passcode="pass-a", now=1100))
+        self.assertIsNone(analyze.verify_session_token(tok, passcode="pass-a", now=99999))
+        # 다른 비밀번호 → 파생 키가 달라 서명 불일치
+        self.assertIsNone(analyze.verify_session_token(tok, passcode="pass-b", now=1050))
+        # 서명 변조
+        body, _, sig = tok.partition(".")
+        flipped = ("A" if sig[0] != "A" else "B") + sig[1:]
+        self.assertIsNone(analyze.verify_session_token(body + "." + flipped, passcode="pass-a", now=1050))
+        self.assertIsNone(analyze.verify_session_token(body + ".", passcode="pass-a", now=1050))
+        self.assertIsNone(analyze.verify_session_token(body, passcode="pass-a", now=1050))
+        # 페이로드 변조(만료 연장) → 서명 불일치
+        forged = base64.urlsafe_b64encode(json.dumps({"exp": 9999999999, "iat": 1, "v": 1}).encode()).rstrip(b"=").decode()
+        self.assertIsNone(analyze.verify_session_token(forged + "." + sig, passcode="pass-a", now=1050))
+        for bad in (None, "", "garbage", "a.b.c", 12345, [tok]):
+            self.assertIsNone(analyze.verify_session_token(bad, passcode="pass-a", now=1050), msg=repr(bad))
+        # APP_PASSCODE가 비어 있으면 토큰 발급 자체가 503
+        with clean_env():
+            with self.assertRaises(analyze.ApiError) as cm:
+                analyze.create_session_token()
+            self.assertEqual((cm.exception.status, cm.exception.code), (503, "passcode_not_configured"))
+
+    def test_check_passcode_uses_constant_time_compare(self):
+        with clean_env(APP_PASSCODE=TEST_PASSCODE):
+            self.assertTrue(analyze.check_passcode(TEST_PASSCODE))
+            self.assertTrue(analyze.check_passcode("  " + TEST_PASSCODE + "  "))
+            for bad in ("", TEST_PASSCODE + "x", TEST_PASSCODE[:-1], None, 123, [TEST_PASSCODE]):
+                self.assertFalse(analyze.check_passcode(bad), msg=repr(bad))
+        with clean_env():
+            self.assertFalse(analyze.check_passcode(""))
+            self.assertFalse(analyze.check_passcode(TEST_PASSCODE))
+        src = API_PATH.read_text(encoding="utf-8")
+        self.assertIn("hmac.compare_digest", src)
+
+
+# ---------------------------------------------------------------------------
+# 9. Neon Postgres 레이어 · 기록/설정 라우트 (가짜 DB로 오프라인 검증)
+# ---------------------------------------------------------------------------
+
+
+class FakeCursor:
+    def __init__(self, conn):
+        self.conn = conn
+        self.rowcount = 0
+        self._rows = []
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def execute(self, sql, params=None):
+        s = " ".join(str(sql).split())
+        self.conn.sql_log.append((s, params))
+        if s.startswith("CREATE TABLE"):
+            self.conn.ddl.append(s)
+            self.rowcount = 0
+        elif s.startswith("INSERT INTO bv_records"):
+            rec_id, category, created_at, payload = params
+            if not isinstance(payload, str):
+                raise TypeError("payload must be a JSON string")
+            rec = json.loads(payload)
+            if rec.get("id") != rec_id or rec.get("category") != category:
+                raise AssertionError("payload/columns mismatch")
+            self.conn.records[rec_id] = {"category": category, "created_at": created_at, "payload": rec}
+            self.rowcount = 1
+        elif s.startswith("SELECT payload FROM bv_records"):
+            rows = sorted(
+                self.conn.records.values(),
+                key=lambda r: (r["created_at"], r["payload"]["id"]),
+                reverse=True,
+            )
+            self._rows = [(json.dumps(r["payload"], ensure_ascii=False),) for r in rows]
+        elif s.startswith("DELETE FROM bv_records"):
+            rec_id = params[0]
+            self.rowcount = 1 if self.conn.records.pop(rec_id, None) is not None else 0
+        elif s.startswith("INSERT INTO bv_settings"):
+            key, value = params
+            self.conn.settings[key] = value
+            self.rowcount = 1
+        elif s.startswith("DELETE FROM bv_settings"):
+            key = params[0]
+            self.rowcount = 1 if self.conn.settings.pop(key, None) is not None else 0
+        elif s.startswith("SELECT key, value FROM bv_settings"):
+            self._rows = list(self.conn.settings.items())
+        elif s == "SELECT 1":
+            self._rows = [(1,)]
+        else:
+            raise AssertionError("unexpected SQL: " + s)
+
+    def fetchall(self):
+        return list(self._rows)
+
+    def fetchone(self):
+        return self._rows[0] if self._rows else None
+
+
+class FakeConn:
+    """psycopg 연결 대역 — 메모리에 bv_records/bv_settings 를 들고 SQL 로그를 남긴다."""
+
+    def __init__(self):
+        self.records = {}
+        self.settings = {}
+        self.ddl = []
+        self.sql_log = []
+        self.commits = 0
+        self.rollbacks = 0
+        self.closed = False
+
+    def cursor(self):
+        return FakeCursor(self)
+
+    def commit(self):
+        self.commits += 1
+
+    def rollback(self):
+        self.rollbacks += 1
+
+    def close(self):
+        self.closed = True
+
+
+def sample_record(rid="r_test_1", category="feed", **over):
+    rec = {
+        "id": rid,
+        "ts": "2026-12-20T10:30:00+09:00",
+        "date": "2026-12-20",
+        "category": category,
+        "feed_ml": 120,
+        "exam_date": None,
+        "actual_ga_weeks": None,
+        "actual_ga_days": None,
+        "exam_ga_label": "",
+        "base_edd": None,
+        "ga_weeks": None,
+        "ga_days": None,
+        "ultrasound_edd": None,
+        "bpd_mm": None,
+        "ac_mm": None,
+        "fl_mm": None,
+        "efw_g": None,
+        "fetal_hr_bpm": None,
+        "memo": "잘 먹음",
+        "analysis": None,
+        "has_photo": True,
+        "thumb": "data:image/jpeg;base64,AAAA",
+    }
+    rec.update(over)
+    return rec
+
+
+class DbLayerTests(unittest.TestCase):
+    def setUp(self):
+        analyze.reset_schema_cache()
+        self.conn = FakeConn()
+
+    def tearDown(self):
+        analyze.reset_schema_cache()
+
+    def patch_db(self):
+        return mock.patch.object(analyze, "_connect_db", return_value=self.conn)
+
+    def test_read_database_url_priority_and_sslmode(self):
+        pooled = "postgresql://u:p@ep-x-pooler.ap-southeast-1.aws.neon.tech/neondb?sslmode=require&channel_binding=require"
+        with clean_env(POSTGRES_URL=pooled, DATABASE_URL="postgresql://u:p@other/db"):
+            self.assertEqual(analyze.read_database_url(), pooled)  # POSTGRES_URL 우선
+            self.assertTrue(analyze.db_configured())
+        with clean_env(DATABASE_URL="postgresql://u:p@ep-x.neon.tech/neondb"):
+            self.assertEqual(analyze.read_database_url(), "postgresql://u:p@ep-x.neon.tech/neondb?sslmode=require")
+        with clean_env(DATABASE_URL="postgresql://u:p@ep-x.neon.tech/neondb?options=endpoint%3Dep-x"):
+            self.assertTrue(analyze.read_database_url().endswith("&sslmode=require"))
+        with clean_env(POSTGRES_URL_NON_POOLING="postgresql://u:p@ep-x.neon.tech/neondb"):
+            self.assertEqual(analyze.read_database_url(), "postgresql://u:p@ep-x.neon.tech/neondb?sslmode=require")
+        with clean_env(POSTGRES_URL="postgresql://bv:bvpw@localhost:5432/bv"):
+            self.assertEqual(analyze.read_database_url(), "postgresql://bv:bvpw@localhost:5432/bv")  # 로컬은 그대로
+        with clean_env():
+            self.assertEqual(analyze.read_database_url(), "")
+            self.assertFalse(analyze.db_configured())
+
+    def test_connect_without_url_raises_503_db_not_configured(self):
+        with clean_env():
+            with self.assertRaises(analyze.ApiError) as cm:
+                analyze._connect_db()
+            self.assertEqual((cm.exception.status, cm.exception.code), (503, "db_not_configured"))
+
+    def test_ensure_sslmode_local_hosts(self):
+        for url in ("postgresql://u:p@127.0.0.1:5432/db", "postgresql://u:p@[::1]:5432/db", "postgresql:///db"):
+            self.assertEqual(analyze.ensure_sslmode(url), url, msg=url)
+        self.assertEqual(analyze.ensure_sslmode(""), "")
+
+    def test_schema_created_once_per_process_and_ping(self):
+        with clean_env(POSTGRES_URL=TEST_DB_URL):
+            with self.patch_db():
+                self.assertTrue(analyze.db_ping())
+                self.assertEqual(len(self.conn.ddl), 2)
+                self.assertEqual(self.conn.ddl[0], analyze.SCHEMA_STATEMENTS[0])
+                self.assertEqual(self.conn.ddl[1], analyze.SCHEMA_STATEMENTS[1])
+                self.assertIn("bv_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW())", self.conn.ddl[0])
+                self.assertIn("bv_records (id TEXT PRIMARY KEY, category TEXT NOT NULL, created_at TEXT NOT NULL, payload JSONB NOT NULL, updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW())", self.conn.ddl[1])
+                # 두 번째 호출은 CREATE TABLE 을 다시 실행하지 않는다
+                analyze.db_upsert_record(sample_record())
+                self.assertEqual(len(self.conn.ddl), 2)
+                self.assertTrue(any(sql == "SELECT 1" for sql, _ in self.conn.sql_log))
+                self.assertTrue(self.conn.closed)
+        # DB 미설정이면 연결을 시도하지 않고 False
+        with clean_env():
+            with mock.patch.object(analyze, "_connect_db", side_effect=AssertionError("should not connect")):
+                self.assertFalse(analyze.db_ping())
+        # 연결 실패해도 예외 없이 False
+        with clean_env(POSTGRES_URL=TEST_DB_URL):
+            with mock.patch.object(analyze, "_connect_db", side_effect=RuntimeError("down")):
+                self.assertFalse(analyze.db_ping())
+
+    def test_upsert_sql_shape_uses_on_conflict_and_jsonb(self):
+        with clean_env(POSTGRES_URL=TEST_DB_URL):
+            with self.patch_db():
+                analyze.db_upsert_record(sample_record())
+        sql, params = self.conn.sql_log[-1]
+        self.assertIn("INSERT INTO bv_records (id, category, created_at, payload, updated_at)", sql)
+        self.assertIn("%s::jsonb", sql)
+        self.assertIn("ON CONFLICT (id) DO UPDATE SET", sql)
+        self.assertEqual(params[0], "r_test_1")
+        self.assertEqual(params[1], "feed")
+        self.assertEqual(params[2], "2026-12-20T10:30:00+09:00")
+        self.assertEqual(json.loads(params[3])["id"], "r_test_1")
+
+    def test_record_roundtrip_is_lossless(self):
+        us = sample_record(
+            "r_us_1", "ultrasound", feed_ml=None,
+            exam_date="2026-12-18", actual_ga_weeks=36, actual_ga_days=5, exam_ga_label="36주 5일",
+            base_edd="2027-01-10", ga_weeks=36, ga_days=1, ultrasound_edd="2027-01-14",
+            bpd_mm=94.9, ac_mm=306.6, fl_mm=None, efw_g=2854, fetal_hr_bpm=159,
+            analysis={"engine": "gemini_vision_v1", "model": "gemini-3.5-flash-lite", "summary": "36주 1일",
+                      "flags": [{"level": "info", "label": "읽었어요", "detail": ""}], "confidence": "high"},
+            thumb="data:image/jpeg;base64," + "Q" * 2000,
+        )
+        with clean_env(POSTGRES_URL=TEST_DB_URL):
+            with self.patch_db():
+                analyze.db_upsert_record(us)
+                got = analyze.db_list_records()
+        self.assertEqual(got, [us])
+
+    def test_delete_and_settings_operations(self):
+        with clean_env(POSTGRES_URL=TEST_DB_URL):
+            with self.patch_db():
+                analyze.db_upsert_records([sample_record("r_a"), sample_record("r_b", "diaper", feed_ml=None)])
+                self.assertEqual(len(analyze.db_list_records()), 2)
+                self.assertTrue(analyze.db_delete_record("r_a"))
+                self.assertFalse(analyze.db_delete_record("r_a"))
+                self.assertEqual([r["id"] for r in analyze.db_list_records()], ["r_b"])
+                self.assertEqual(analyze.db_get_settings(), {})
+                analyze.db_set_setting("base_edd", "2027-01-10")
+                analyze.db_set_setting("base_edd", "2027-01-11")
+                self.assertEqual(analyze.db_get_settings(), {"base_edd": "2027-01-11"})
+                analyze.db_delete_setting("base_edd")
+                self.assertEqual(analyze.db_get_settings(), {})
+        self.assertTrue(any("DELETE FROM bv_settings WHERE key = %s" in s for s, _ in self.conn.sql_log))
+
+    def test_validate_record_payload(self):
+        rec = analyze.validate_record_payload(sample_record(" r_pad "))
+        self.assertEqual(rec["id"], "r_pad")
+        for bad in (
+            None, "str", [],
+            {"id": "", "category": "feed"},
+            {"id": "has space", "category": "feed"},
+            {"id": "x" * 200, "category": "feed"},
+            {"id": "r_1", "category": "nope"},
+            {"id": "r_1", "category": "feed", "ts": 123},
+        ):
+            with self.assertRaises(analyze.ApiError) as cm:
+                analyze.validate_record_payload(bad)
+            self.assertEqual(cm.exception.status, 400, msg=repr(bad))
+        big = sample_record("r_big", thumb="data:image/jpeg;base64," + "A" * (analyze.MAX_RECORD_JSON_BYTES + 10))
+        with self.assertRaises(analyze.ApiError) as cm:
+            analyze.validate_record_payload(big)
+        self.assertEqual((cm.exception.status, cm.exception.code), (413, "record_too_large"))
+
+
+class RecordsRouteTests(unittest.TestCase):
+    def setUp(self):
+        analyze.reset_schema_cache()
+        self.conn = FakeConn()
+        self.client = analyze.app.test_client()
+        self.token = analyze.create_session_token(TEST_PASSCODE)
+
+    def tearDown(self):
+        analyze.reset_schema_cache()
+
+    def patch_db(self):
+        return mock.patch.object(analyze, "_connect_db", return_value=self.conn)
+
+    def auth(self):
+        return {"X-App-Token": self.token}
+
+    def test_records_full_crud_roundtrip(self):
+        with clean_env(APP_PASSCODE=TEST_PASSCODE, POSTGRES_URL=TEST_DB_URL), self.patch_db():
+            empty = self.client.get("/api/records", headers=self.auth())
+            self.assertEqual(empty.status_code, 200)
+            self.assertEqual(empty.get_json(), {"ok": True, "records": [], "settings": {}})
+
+            rec = sample_record()
+            r = self.client.post("/api/records", json=rec, headers=self.auth())
+            self.assertEqual(r.status_code, 200)
+            self.assertEqual(r.get_json()["record"]["id"], "r_test_1")
+            # 같은 id로 다시 올리면 교체(upsert) — {record: {...}} 형태도 받는다
+            r = self.client.post("/api/records", json={"record": sample_record(memo="다시 적음")}, headers=self.auth())
+            self.assertEqual(r.status_code, 200)
+            self.assertEqual(len(self.conn.records), 1)
+
+            us = sample_record(
+                "r_us_1", "ultrasound", feed_ml=None, exam_date="2026-12-18", actual_ga_weeks=36,
+                actual_ga_days=5, exam_ga_label="36주 5일", base_edd="2027-01-10", ga_weeks=36, ga_days=1,
+                ultrasound_edd="2027-01-14", bpd_mm=94.9, ac_mm=306.6, efw_g=2854, fetal_hr_bpm=159,
+                thumb="data:image/jpeg;base64,BBBB",
+            )
+            self.assertEqual(self.client.post("/api/records", json=us, headers=self.auth()).status_code, 200)
+
+            put = self.client.put("/api/settings", json={"base_edd": "2027-01-10"}, headers=self.auth())
+            self.assertEqual(put.status_code, 200)
+            self.assertEqual(put.get_json(), {"ok": True, "settings": {"base_edd": "2027-01-10"}})
+
+            got = self.client.get("/api/records", headers=self.auth()).get_json()
+            self.assertEqual(len(got["records"]), 2)
+            by_id = {x["id"]: x for x in got["records"]}
+            self.assertEqual(by_id["r_test_1"]["memo"], "다시 적음")
+            self.assertEqual(by_id["r_us_1"]["bpd_mm"], 94.9)
+            self.assertEqual(by_id["r_us_1"]["fetal_hr_bpm"], 159)
+            self.assertEqual(by_id["r_us_1"]["exam_date"], "2026-12-18")
+            self.assertEqual(by_id["r_us_1"]["actual_ga_weeks"], 36)
+            self.assertEqual(by_id["r_us_1"]["actual_ga_days"], 5)
+            self.assertEqual(by_id["r_us_1"]["ultrasound_edd"], "2027-01-14")
+            self.assertEqual(by_id["r_us_1"]["thumb"], "data:image/jpeg;base64,BBBB")
+            self.assertEqual(got["settings"], {"base_edd": "2027-01-10"})
+
+            d = self.client.delete("/api/records?id=r_test_1", headers=self.auth())
+            self.assertEqual(d.status_code, 200)
+            self.assertEqual(d.get_json(), {"ok": True, "deleted": True, "id": "r_test_1"})
+            d2 = self.client.delete("/api/records?id=r_test_1", headers=self.auth())
+            self.assertEqual(d2.get_json()["deleted"], False)
+            missing = self.client.delete("/api/records", headers=self.auth())
+            self.assertEqual(missing.status_code, 400)
+            self.assertEqual(missing.get_json()["code"], "missing_id")
+
+    def test_bulk_migration_endpoint(self):
+        recs = [
+            sample_record("r_a"),
+            sample_record("r_b", "diaper", feed_ml=None),
+            sample_record("r_c", "sleep", feed_ml=None),
+        ]
+        with clean_env(APP_PASSCODE=TEST_PASSCODE, POSTGRES_URL=TEST_DB_URL), self.patch_db():
+            r = self.client.post("/api/records/bulk", json={"records": recs}, headers=self.auth())
+            self.assertEqual(r.status_code, 200)
+            self.assertEqual(r.get_json(), {"ok": True, "upserted": 3, "ids": ["r_a", "r_b", "r_c"]})
+            got = self.client.get("/api/records", headers=self.auth()).get_json()
+            self.assertEqual(len(got["records"]), 3)
+            # 기록이 섞여 잘못되면 400 이고 아무것도 저장되지 않는다
+            bad = self.client.post(
+                "/api/records/bulk",
+                json={"records": [sample_record("r_ok"), {"id": "r_bad", "category": "nope"}]},
+                headers=self.auth(),
+            )
+            self.assertEqual(bad.status_code, 400)
+            self.assertNotIn("r_ok", self.conn.records)
+            nb = self.client.post("/api/records/bulk", json={"records": "nope"}, headers=self.auth())
+            self.assertEqual(nb.status_code, 400)
+            empty = self.client.post("/api/records/bulk", json={"records": []}, headers=self.auth())
+            self.assertEqual(empty.get_json(), {"ok": True, "upserted": 0, "ids": []})
+            # 쿠키 로그인으로도 bulk 인증이 된다
+            client2 = analyze.app.test_client()
+            self.assertEqual(client2.post("/api/auth/login", json={"passcode": TEST_PASSCODE}).status_code, 200)
+            ok = client2.post("/api/records/bulk", json={"records": [sample_record("r_cookie")]})
+            self.assertEqual(ok.status_code, 200)
+            self.assertIn("r_cookie", self.conn.records)
+
+    def test_settings_validation(self):
+        with clean_env(APP_PASSCODE=TEST_PASSCODE, POSTGRES_URL=TEST_DB_URL), self.patch_db():
+            self.assertEqual(self.client.put("/api/settings", json={"base_edd": "2027-01-10"}).status_code, 401)
+            bad = self.client.put("/api/settings", json={"base_edd": "2027-02-30"}, headers=self.auth())
+            self.assertEqual(bad.status_code, 400)
+            self.assertEqual(bad.get_json()["code"], "invalid_base_edd")
+            missing = self.client.put("/api/settings", json={"other": 1}, headers=self.auth())
+            self.assertEqual(missing.status_code, 400)
+            ok = self.client.put("/api/settings", json={"base_edd": "2027-01-10"}, headers=self.auth())
+            self.assertEqual(ok.get_json()["settings"], {"base_edd": "2027-01-10"})
+            cleared = self.client.put("/api/settings", json={"base_edd": ""}, headers=self.auth())
+            self.assertEqual(cleared.get_json()["settings"], {})
+            self.assertNotIn("base_edd", self.conn.settings)
+
+    def test_db_not_configured_returns_503_code(self):
+        with clean_env(APP_PASSCODE=TEST_PASSCODE), self.patch_db():
+            for method, path, body in (
+                ("get", "/api/records", None),
+                ("post", "/api/records", sample_record()),
+                ("post", "/api/records/bulk", {"records": [sample_record()]}),
+                ("delete", "/api/records?id=r_test_1", None),
+                ("put", "/api/settings", {"base_edd": "2027-01-10"}),
+            ):
+                fn = getattr(self.client, method)
+                res = fn(path, json=body, headers=self.auth()) if body is not None else fn(path, headers=self.auth())
+                self.assertEqual(res.status_code, 503, msg=path)
+                self.assertEqual(res.get_json()["code"], "db_not_configured", msg=path)
+
+    def test_errors_do_not_leak_connection_secrets(self):
+        secret_url = "postgresql://bvuser:super-secret-pw@ep-x.neon.tech/neondb?sslmode=require"
+        with clean_env(APP_PASSCODE=TEST_PASSCODE, POSTGRES_URL=secret_url):
+            with mock.patch.object(
+                analyze, "_connect_db",
+                side_effect=analyze.ApiError(503, "db_unreachable", "데이터베이스에 연결하지 못했어요. 잠시 후 다시 시도해 주세요."),
+            ):
+                res = self.client.get("/api/records", headers=self.auth())
+            self.assertEqual(res.status_code, 503)
+            text = res.get_data(as_text=True)
+            self.assertNotIn("super-secret-pw", text)
+            self.assertNotIn("ep-x.neon.tech", text)
+            with mock.patch.object(analyze, "_connect_db", return_value=self.conn):
+                with mock.patch.object(analyze, "db_list_records", side_effect=RuntimeError("boom super-secret-pw")):
+                    res = self.client.get("/api/records", headers=self.auth())
+            self.assertEqual(res.status_code, 500)
+            self.assertNotIn("super-secret-pw", res.get_data(as_text=True))
+
+
+# ---------------------------------------------------------------------------
+# 10. 잠금·동기화 UI 정적 검증 (public/index.html)
+# ---------------------------------------------------------------------------
+
+
+class StaticAuthAndCloudUiTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.html_text = HTML_PATH.read_text(encoding="utf-8")
+        cls.tree = lxml_html.fromstring(cls.html_text)
+        cls.script_text = "\n".join(s.text or "" for s in cls.tree.xpath("//script"))
+        cls.ids = set(cls.tree.xpath("//*[@id]/@id"))
+
+    def test_auth_screen_elements_exist(self):
+        for eid in (
+            "authScreen", "authLoading", "lockForm", "setupBox", "offlineBox", "passcodeInput", "lockError",
+            "lockSubmit", "openEnvBtn", "envUrlText", "recheckAuth", "retryConnect",
+            "syncPill", "lockBtn", "lockBtnFoot", "migrateBanner",
+        ):
+            self.assertEqual(len(self.tree.xpath("//*[@id='%s']" % eid)), 1, msg=eid)
+        self.assertEqual(self.tree.xpath("//input[@id='passcodeInput']/@type"), ["password"])
+        self.assertEqual(len(self.tree.xpath("//*[@id='lockForm']//button[@type='submit']")), 1)
+        body = self.tree.xpath("//body")[0]
+        self.assertIn("bv-locked", body.get("class") or "")
+        for phrase in (
+            "가족 비밀번호",
+            "Vercel에서 가족 비밀번호(APP_PASSCODE)만 설정하면 바로 열려요!",
+            "☁️ 클라우드 동기화",
+            "가족 클라우드(Neon Postgres)",
+        ):
+            self.assertIn(phrase, self.html_text, msg=phrase)
+
+    def test_script_auth_and_cloud_tokens(self):
+        for token in (
+            'fetch("api/auth/me"', 'fetch("api/auth/login"', 'fetch("api/auth/logout"',
+            'apiFetch("api/records"', 'apiFetch("api/records/bulk"', 'apiFetch("api/records?id="',
+            'apiFetch("api/settings"', 'apiFetch("api/records", { method: "POST", body: rec })',
+            'LS_TOKEN_KEY = "bvweb.token"', "X-App-Token", 'credentials: "same-origin"',
+            "☁️ 클라우드 동기화 중", "☁️ 클라우드 동기화됨", "이 기기에 남아 있는 기록 ", "개를 DB로 올리기",
+            "setAuthMode", "refreshAuthState", "syncFromCloud", "migrateToCloud", "pushRecordToCloud",
+            "renderMigrateBanner", "localOnlyRecords", "withAuth", "bv-locked",
+        ):
+            self.assertIn(token, self.script_text, msg=token)
+        self.assertIn("이 기기 잠그기", self.html_text)
+        # 비밀번호·연결 문자열을 프론트엔드에 하드코딩하지 않는다
+        self.assertNotIn("APP_PASSCODE", self.script_text)
+        self.assertNotIn("DATABASE_URL", self.script_text)
+        self.assertNotIn("POSTGRES_URL", self.script_text)
+        self.assertNotRegex(self.html_text, r"https?://")
+        # 기존 이 기기 저장 구조(localStorage 캐시 · EDD · 내보내기)는 그대로 유지
+        self.assertIn('LS_PREFIX = "bvweb.rec:"', self.script_text)
+        self.assertIn('LS_EDD_KEY = "bvweb.edd"', self.script_text)
+        # 인증 요청(analyze)에도 토큰 헤더를 붙인다
+        self.assertIn('withAuth({ "Content-Type": "application/json" })', self.script_text)
+        # 저장·삭제가 클라우드로 이어진다
+        self.assertIn("pushRecordToCloud(rec)", self.script_text)
+        self.assertIn('apiFetch("api/records?id="', self.script_text)
+
+    def test_js_braces_balanced_after_auth_ui(self):
+        ok, msg = balanced(self.script_text)
+        self.assertTrue(ok, msg=msg)
+
+    def test_all_dollar_ids_exist_after_auth_ui(self):
+        refs = set(re.findall(r'\$\("([A-Za-z0-9_]+)"\)', self.script_text))
+        missing = sorted(r for r in refs if r not in self.ids)
+        self.assertEqual(missing, [])
+        self.assertIn("migrateBtn", self.script_text)  # 배너 버튼은 innerHTML 로 생성
 
 
 if __name__ == "__main__":
