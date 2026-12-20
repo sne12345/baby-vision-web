@@ -261,6 +261,25 @@ h1 {
 .measure .m-k { font-size: 11.5px; color: var(--quiet); }
 .measure .m-v { font-size: 14.5px; font-weight: 700; letter-spacing: -0.01em; }
 .measure.missing .m-v { color: var(--faint); font-weight: 600; font-size: 13px; }
+.us-block { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.us-block + .us-block { border-top: 1px dashed var(--line); padding-top: 10px; }
+.us-block-title { font-size: 12.5px; font-weight: 800; color: var(--key-text-soft); line-height: 1.35; }
+.us-block-sub { line-height: 1.4; }
+.us-span2 { grid-column: 1 / -1; }
+.us-pair { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; }
+.exam-ga-value {
+  min-height: 44px; display: flex; align-items: center; border-radius: var(--radius-in);
+  background: var(--card); padding: 8px 10px; font-size: 15px; font-weight: 800; line-height: 1.25;
+}
+.exam-ga-value.missing { color: var(--faint); font-weight: 600; font-size: 13px; }
+
+/* 기준 출산예정일 카드 */
+.edd { display: flex; flex-direction: column; gap: 8px; }
+.edd-input-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.edd-input-row .field-label { flex: 0 0 auto; }
+.edd-input-row input[type="date"] { flex: 1 1 150px; min-width: 0; max-width: 220px; }
+.edd-status { color: var(--quiet); flex: 1 1 160px; min-width: 0; }
+.sec-title-sm { font-size: 17px; }
 
 .an-honest {
   background: var(--fill); border-radius: 12px; padding: 10px 12px;
@@ -303,14 +322,14 @@ h1 {
 .fill-badge.ai { background: var(--green-bg); color: var(--green); }
 .fill-badge.edited { background: var(--amber-bg); color: var(--amber); }
 .fill-badge.manual { background: var(--fill-strong); color: var(--quiet); }
-textarea, input[type="datetime-local"] {
+textarea, input[type="datetime-local"], input[type="date"] {
   width: 100%; min-width: 0; min-height: 44px; border: 0; border-radius: var(--radius-in);
   background: var(--fill); color: var(--text); padding: 11px 12px;
   font-size: 16px; line-height: 1.45; -webkit-appearance: none; appearance: none;
 }
 textarea { resize: vertical; min-height: 68px; display: block; }
-input[type="datetime-local"] { display: block; }
-textarea:focus, input[type="datetime-local"]:focus { outline: none; box-shadow: 0 0 0 2px var(--key); }
+input[type="datetime-local"], input[type="date"] { display: block; }
+textarea:focus, input[type="datetime-local"]:focus, input[type="date"]:focus { outline: none; box-shadow: 0 0 0 2px var(--key); }
 ::placeholder { color: var(--faint); opacity: 1; }
 
 .key-btn {
@@ -461,6 +480,7 @@ textarea:focus, input[type="datetime-local"]:focus { outline: none; box-shadow: 
     grid-template-areas:
       "top top"
       "banner banner"
+      "edd timeline"
       "today timeline"
       "capture timeline"
       "compose timeline"
@@ -471,6 +491,7 @@ textarea:focus, input[type="datetime-local"]:focus { outline: none; box-shadow: 
   }
   html[data-wide] .top { grid-area: top; }
   html[data-wide] .banner { grid-area: banner; }
+  html[data-wide] .edd { grid-area: edd; }
   html[data-wide] .today { grid-area: today; }
   html[data-wide] .capture { grid-area: capture; }
   html[data-wide] .compose { grid-area: compose; }
@@ -504,6 +525,16 @@ textarea:focus, input[type="datetime-local"]:focus { outline: none; box-shadow: 
       </div>
     </div>
   </header>
+
+  <section class="edd card" aria-labelledby="eddTitle">
+    <h2 class="sec-title sec-title-sm" id="eddTitle">기준 출산예정일</h2>
+    <p class="small quiet">한 번 입력하면 이 기기에만 저장돼요 · 오늘 D-day와 초음파 촬영일 기준 실제 주수를 계산해요</p>
+    <div class="edd-input-row">
+      <label class="field-label" for="baseEdd">기준 출산예정일 (EDD)</label>
+      <input id="baseEdd" type="date" aria-label="기준 출산예정일 (EDD)">
+      <span class="edd-status small" id="baseEddStatus"></span>
+    </div>
+  </section>
 
   <div id="serviceBanner" class="banner" role="status" aria-live="polite" hidden></div>
 
@@ -570,55 +601,85 @@ textarea:focus, input[type="datetime-local"]:focus { outline: none; box-shadow: 
     </div>
 
     <div class="field" id="ultrasoundField" hidden>
-      <p class="field-label">초음파 수치 <span class="quiet">(AI가 읽은 값을 채워요 · 못 읽은 값은 비워 둬요)</span></p>
-      <div class="us-grid">
-        <div class="us-item">
-          <div class="us-item-head"><label class="field-label" for="gaWeeks">임신 주수(주)</label><span class="fill-badge" id="gaWeeksBadge" hidden></span></div>
-          <div class="ml-input-wrap">
-            <input id="gaWeeks" type="number" inputmode="numeric" min="0" max="45" step="1" placeholder="36" autocomplete="off">
-            <span class="ml-unit">주</span>
+      <div class="us-block" id="usActualBlock">
+        <p class="us-block-title">① 촬영일 기준 실제 주수</p>
+        <p class="us-block-sub small quiet">촬영 날짜와 내 기준 출산예정일로 계산해요 · 사진에 적힌 예상 주수와는 따로예요</p>
+        <div class="us-grid">
+          <div class="us-item">
+            <div class="us-item-head"><label class="field-label" for="examDate">촬영 날짜</label><span class="fill-badge" id="examDateBadge" hidden></span></div>
+            <div class="ml-input-wrap"><input id="examDate" type="date"></div>
+          </div>
+          <div class="us-item">
+            <span class="field-label">촬영일 기준 주수</span>
+            <div class="exam-ga-value missing" id="examGaCalc">계산 전</div>
           </div>
         </div>
+        <p class="inline-note small" id="examGaNeed" hidden></p>
         <div class="us-item">
-          <div class="us-item-head"><label class="field-label" for="gaDays">임신 주수(일)</label><span class="fill-badge" id="gaDaysBadge" hidden></span></div>
-          <div class="ml-input-wrap">
-            <input id="gaDays" type="number" inputmode="numeric" min="0" max="6" step="1" placeholder="5" autocomplete="off">
-            <span class="ml-unit">일</span>
-          </div>
+          <label class="field-label" for="baseEddInline">기준 출산예정일 (내 EDD)</label>
+          <div class="ml-input-wrap"><input id="baseEddInline" type="date" aria-label="기준 출산예정일 (내 EDD)"></div>
         </div>
-        <div class="us-item">
-          <div class="us-item-head"><label class="field-label" for="bpdMm">BPD (양두정경)</label><span class="fill-badge" id="bpdMmBadge" hidden></span></div>
-          <div class="ml-input-wrap">
-            <input id="bpdMm" type="number" inputmode="decimal" min="0" max="200" step="0.1" placeholder="예: 91.2" autocomplete="off">
-            <span class="ml-unit">mm</span>
+      </div>
+
+      <div class="us-block" id="usPrintedBlock">
+        <p class="us-block-title">② 초음파 사진에 표시된 예상값</p>
+        <p class="us-block-sub small quiet">AI가 사진에서 읽은 글자 그대로예요 · 못 읽은 값은 비워 둬요</p>
+        <div class="us-grid">
+          <div class="us-item us-span2">
+            <div class="us-item-head">
+              <span class="field-label">예상 주수 (GA)</span>
+              <span class="fill-badge" id="gaWeeksBadge" hidden></span>
+              <span class="fill-badge" id="gaDaysBadge" hidden></span>
+            </div>
+            <div class="us-pair">
+              <div class="ml-input-wrap">
+                <input id="gaWeeks" type="number" inputmode="numeric" min="0" max="45" step="1" placeholder="36" autocomplete="off" aria-label="예상 주수 (GA) 주">
+                <span class="ml-unit">주</span>
+              </div>
+              <div class="ml-input-wrap">
+                <input id="gaDays" type="number" inputmode="numeric" min="0" max="6" step="1" placeholder="5" autocomplete="off" aria-label="예상 주수 (GA) 일">
+                <span class="ml-unit">일</span>
+              </div>
+            </div>
           </div>
-        </div>
-        <div class="us-item">
-          <div class="us-item-head"><label class="field-label" for="acMm">AC (복부 둘레)</label><span class="fill-badge" id="acMmBadge" hidden></span></div>
-          <div class="ml-input-wrap">
-            <input id="acMm" type="number" inputmode="decimal" min="0" max="600" step="0.1" placeholder="예: 301" autocomplete="off">
-            <span class="ml-unit">mm</span>
+          <div class="us-item">
+            <div class="us-item-head"><label class="field-label" for="usEdd">예상 출산일 (EDD)</label><span class="fill-badge" id="usEddBadge" hidden></span></div>
+            <div class="ml-input-wrap"><input id="usEdd" type="date"></div>
           </div>
-        </div>
-        <div class="us-item">
-          <div class="us-item-head"><label class="field-label" for="flMm">FL (대퇴골 길이)</label><span class="fill-badge" id="flMmBadge" hidden></span></div>
-          <div class="ml-input-wrap">
-            <input id="flMm" type="number" inputmode="decimal" min="0" max="150" step="0.1" placeholder="예: 68" autocomplete="off">
-            <span class="ml-unit">mm</span>
+          <div class="us-item">
+            <div class="us-item-head"><label class="field-label" for="bpdMm">BPD (양두정경)</label><span class="fill-badge" id="bpdMmBadge" hidden></span></div>
+            <div class="ml-input-wrap">
+              <input id="bpdMm" type="number" inputmode="decimal" min="0" max="200" step="0.1" placeholder="예: 91.2" autocomplete="off">
+              <span class="ml-unit">mm</span>
+            </div>
           </div>
-        </div>
-        <div class="us-item">
-          <div class="us-item-head"><label class="field-label" for="efwG">EFW (예상 몸무게)</label><span class="fill-badge" id="efwGBadge" hidden></span></div>
-          <div class="ml-input-wrap">
-            <input id="efwG" type="number" inputmode="numeric" min="0" max="6000" step="10" placeholder="예: 2850" autocomplete="off">
-            <span class="ml-unit">g</span>
+          <div class="us-item">
+            <div class="us-item-head"><label class="field-label" for="acMm">AC (복부 둘레)</label><span class="fill-badge" id="acMmBadge" hidden></span></div>
+            <div class="ml-input-wrap">
+              <input id="acMm" type="number" inputmode="decimal" min="0" max="600" step="0.1" placeholder="예: 301" autocomplete="off">
+              <span class="ml-unit">mm</span>
+            </div>
           </div>
-        </div>
-        <div class="us-item">
-          <div class="us-item-head"><label class="field-label" for="fetalHrBpm">심박수 (bpm)</label><span class="fill-badge" id="fetalHrBpmBadge" hidden></span></div>
-          <div class="ml-input-wrap">
-            <input id="fetalHrBpm" type="number" inputmode="numeric" min="40" max="250" step="1" placeholder="예: 159" autocomplete="off">
-            <span class="ml-unit">bpm</span>
+          <div class="us-item">
+            <div class="us-item-head"><label class="field-label" for="flMm">FL (대퇴골 길이)</label><span class="fill-badge" id="flMmBadge" hidden></span></div>
+            <div class="ml-input-wrap">
+              <input id="flMm" type="number" inputmode="decimal" min="0" max="150" step="0.1" placeholder="예: 68" autocomplete="off">
+              <span class="ml-unit">mm</span>
+            </div>
+          </div>
+          <div class="us-item">
+            <div class="us-item-head"><label class="field-label" for="efwG">EFW (예상 몸무게)</label><span class="fill-badge" id="efwGBadge" hidden></span></div>
+            <div class="ml-input-wrap">
+              <input id="efwG" type="number" inputmode="numeric" min="0" max="6000" step="10" placeholder="예: 2850" autocomplete="off">
+              <span class="ml-unit">g</span>
+            </div>
+          </div>
+          <div class="us-item">
+            <div class="us-item-head"><label class="field-label" for="fetalHrBpm">심박수 (bpm)</label><span class="fill-badge" id="fetalHrBpmBadge" hidden></span></div>
+            <div class="ml-input-wrap">
+              <input id="fetalHrBpm" type="number" inputmode="numeric" min="40" max="250" step="1" placeholder="예: 159" autocomplete="off">
+              <span class="ml-unit">bpm</span>
+            </div>
           </div>
         </div>
       </div>
@@ -633,6 +694,7 @@ textarea:focus, input[type="datetime-local"]:focus { outline: none; box-shadow: 
     <div class="field">
       <label class="field-label" for="recTime">기록 시간</label>
       <input id="recTime" type="datetime-local">
+      <p class="small quiet" id="recTimeHint" hidden></p>
     </div>
 
     <div class="compose-actions">
@@ -684,7 +746,7 @@ textarea:focus, input[type="datetime-local"]:focus { outline: none; box-shadow: 
 
   <footer class="foot">
     <p><strong>꼭 알아 두세요</strong> — 이 앱은 의료기기가 아니에요. AI 판독은 사진에서 보이는 글자·색을 참고용으로 1차 확인하는 것이며, 진단·치료 결정이 아니에요.</p>
-    <p>초음파 수치(임신 주수·BPD·AC·FL·EFW·심박수)는 AI가 사진에서 읽지 못한 값을 지어내지 않고 비워 둬요. 저장 전에 사진과 비교해 확인·수정해 주세요. 수치는 담당 산부인과 선생님 안내를 기준으로 해 주세요.</p>
+    <p>초음파 수치(촬영 날짜·예상 주수(GA)·예상 출산일(EDD)·BPD·AC·FL·EFW·심박수)는 AI가 사진에서 읽지 못한 값을 지어내지 않고 비워 둬요. 촬영일 기준 실제 주수는 내가 넣은 기준 출산예정일로 계산한 참고값이에요. 저장 전에 사진과 비교해 확인·수정해 주세요. 수치는 담당 산부인과 선생님 안내를 기준으로 해 주세요.</p>
     <p>아기가 아파 보이거나 대변·피부 이상이 걱정되면 앱 결과와 상관없이 소아과에 상담하세요.</p>
     <p><strong>개인정보</strong> — 업로드한 사진은 AI 판독을 위해 Google Gemini API로 전송되며, 판독 직후 서버에 저장하지 않아요. 판독 결과와 썸네일은 이 기기의 브라우저(localStorage)에만 저장되고, ‘내 기록 보관함’에서 언제든 내보내거나 지울 수 있어요.</p>
   </footer>
@@ -701,9 +763,9 @@ textarea:focus, input[type="datetime-local"]:focus { outline: none; box-shadow: 
     diaper: { label: "기저귀/대변", emoji: "👶", hint: "대변 색을 AI가 참고로 확인해요" },
     skin: { label: "피부/태열", emoji: "🩹", hint: "붉은기·건조를 AI가 참고로 확인해요" },
     sleep: { label: "수면/자세", emoji: "😴", hint: "수면 환경 밝기·물건을 AI가 참고로 봐요" },
-    ultrasound: { label: "초음파/검진", emoji: "🤰", hint: "화면의 GA·BPD·AC·FL·EFW·심박수를 AI가 읽어요" }
+    ultrasound: { label: "초음파/검진", emoji: "🤰", hint: "AI가 촬영 날짜와 화면의 GA·예상 출산일·BPD·AC·FL·EFW·심박수를 읽어요" }
   };
-  var DUE_DATE = "2027-01-10";
+  var LS_EDD_KEY = "bvweb.edd";
   var LS_PREFIX = "bvweb.rec:";
   var MAX_SIDE = 1024;
   var JPEG_QUALITY = 0.78;
@@ -713,14 +775,19 @@ textarea:focus, input[type="datetime-local"]:focus { outline: none; box-shadow: 
   var ANALYZE_TIMEOUT_MS = 30000;
   var ML_OPTIONS = [40, 60, 80, 100, 120, 150, 180, 200];
   var US_INPUTS = [
-    { key: "ga_weeks", id: "gaWeeks", badge: "gaWeeksBadge", name: "임신 주수(주)" },
-    { key: "ga_days", id: "gaDays", badge: "gaDaysBadge", name: "임신 주수(일)" },
+    { key: "ga_weeks", id: "gaWeeks", badge: "gaWeeksBadge", name: "예상 주수(주)" },
+    { key: "ga_days", id: "gaDays", badge: "gaDaysBadge", name: "예상 주수(일)" },
     { key: "bpd_mm", id: "bpdMm", badge: "bpdMmBadge", name: "BPD" },
     { key: "ac_mm", id: "acMm", badge: "acMmBadge", name: "AC" },
     { key: "fl_mm", id: "flMm", badge: "flMmBadge", name: "FL" },
     { key: "efw_g", id: "efwG", badge: "efwGBadge", name: "EFW" },
     { key: "fetal_hr_bpm", id: "fetalHrBpm", badge: "fetalHrBpmBadge", name: "심박수" }
   ];
+  var US_DATE_INPUTS = [
+    { key: "exam_date", id: "examDate", badge: "examDateBadge", name: "촬영 날짜" },
+    { key: "ultrasound_edd", id: "usEdd", badge: "usEddBadge", name: "예상 출산일(EDD)" }
+  ];
+  var US_ALL_INPUTS = US_INPUTS.concat(US_DATE_INPUTS);
   var LEVEL_RANK = { ok: 0, info: 1, notice: 2, alert: 3 };
   var TRASH_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h16"/><path d="M9 7V5.5A1.5 1.5 0 0 1 10.5 4h3A1.5 1.5 0 0 1 15 5.5V7"/><path d="M6.5 7l.8 11.2A2 2 0 0 0 9.3 20h5.4a2 2 0 0 0 2-1.8L17.5 7"/><path d="M10 11v5M14 11v5"/></svg>';
 
@@ -747,6 +814,84 @@ textarea:focus, input[type="datetime-local"]:focus { outline: none; box-shadow: 
 
   function ymd(d) {
     return d.getFullYear() + "-" + pad2(d.getMonth() + 1) + "-" + pad2(d.getDate());
+  }
+
+  /* ---------- 날짜(YYYY-MM-DD) · 촬영일 기준 주수 계산 ---------- */
+
+  var YMD_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
+
+  function parseYmd(s) {
+    if (typeof s !== "string") return null;
+    var m = YMD_RE.exec(s.trim());
+    if (!m) return null;
+    var y = Number(m[1]), mo = Number(m[2]), d = Number(m[3]);
+    var t = Date.UTC(y, mo - 1, d);
+    var dt = new Date(t);
+    if (dt.getUTCFullYear() !== y || dt.getUTCMonth() !== mo - 1 || dt.getUTCDate() !== d) return null;
+    return { y: y, m: mo, d: d, utc: t, ymd: m[1] + "-" + m[2] + "-" + m[3] };
+  }
+
+  function isValidYmd(s) { return !!parseYmd(s); }
+
+  function fmtYmdDot(s) {
+    var p = parseYmd(s);
+    return p ? p.y + "." + p.m + "." + p.d : "";
+  }
+
+  // 촬영일(exam_date) + 기준 출산예정일(base EDD) → 촬영일 기준 실제 주수.
+  // 출산예정일 = 임신 280일(40주 0일) 기준. 예) 촬영일이 EDD 23일 전이면 280 - 23 = 257일 = 36주 5일.
+  // api/analyze.py의 compute_ga_from_exam()과 같은 계산이다.
+  function computeGaFromExam(examDate, baseEdd) {
+    var e = parseYmd(examDate), b = parseYmd(baseEdd);
+    if (!e || !b) return null;
+    var diff = Math.round((b.utc - e.utc) / 86400000);
+    var total = 280 - diff;
+    if (total < 0 || total > 44 * 7 + 6) return null;
+    return { weeks: Math.floor(total / 7), days: total % 7, totalDays: total };
+  }
+
+  function gaPairText(weeks, days) {
+    if (weeks === null || weeks === undefined || weeks === "" || !isFinite(Number(weeks))) return "";
+    var s = Number(weeks) + "주";
+    if (days !== null && days !== undefined && days !== "" && isFinite(Number(days))) s += " " + Number(days) + "일";
+    return s;
+  }
+
+  function getBaseEdd() {
+    try {
+      var v = localStorage.getItem(LS_EDD_KEY) || "";
+      return isValidYmd(v) ? parseYmd(v).ymd : "";
+    } catch (e) { return ""; }
+  }
+
+  function saveBaseEdd(v) {
+    var clean = isValidYmd(v) ? parseYmd(v).ymd : "";
+    try {
+      if (clean) localStorage.setItem(LS_EDD_KEY, clean);
+      else localStorage.removeItem(LS_EDD_KEY);
+    } catch (e) {}
+    syncBaseEddInputs();
+    renderHeader();
+    renderBaseEddStatus();
+    updateExamGaUI();
+  }
+
+  function syncBaseEddInputs() {
+    var v = getBaseEdd();
+    if ($("baseEdd") && $("baseEdd").value !== v) $("baseEdd").value = v;
+    if ($("baseEddInline") && $("baseEddInline").value !== v) $("baseEddInline").value = v;
+  }
+
+  function renderBaseEddStatus() {
+    var el = $("baseEddStatus");
+    if (!el) return;
+    var v = getBaseEdd();
+    if (!v) { el.textContent = "아직 비어 있어요 · 한 번 입력하면 이 기기에 저장돼요"; return; }
+    var p = parseYmd(v);
+    var now = new Date();
+    var diff = Math.round((p.utc - Date.UTC(now.getFullYear(), now.getMonth(), now.getDate())) / 86400000);
+    var dday = diff > 0 ? "D-" + diff : (diff === 0 ? "D-day" : "D+" + Math.abs(diff));
+    el.textContent = "저장됨 · " + fmtYmdDot(v) + " · " + dday;
   }
 
   function isoWithOffset(d) {
@@ -843,11 +988,11 @@ textarea:focus, input[type="datetime-local"]:focus { outline: none; box-shadow: 
   }
 
   function dueLabelText(now) {
-    var parts = DUE_DATE.split("-").map(Number);
-    var due = new Date(parts[0], parts[1] - 1, parts[2]);
-    var today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-    var diff = Math.round((due.getTime() - today.getTime()) / 86400000);
-    var dueText = parts[0] + "." + parts[1] + "." + parts[2];
+    var edd = getBaseEdd();
+    if (!edd) return "기준 출산예정일을 입력하면 D-day를 보여줘요";
+    var p = parseYmd(edd);
+    var diff = Math.round((p.utc - Date.UTC(now.getFullYear(), now.getMonth(), now.getDate())) / 86400000);
+    var dueText = p.y + "." + p.m + "." + p.d;
     if (diff > 0) return "출산 예정일 " + dueText + " · D-" + diff;
     if (diff === 0) return "출산 예정일 " + dueText + " · 오늘";
     return "출산 예정일 " + dueText + " · +" + Math.abs(diff) + "일";
@@ -1064,33 +1209,61 @@ textarea:focus, input[type="datetime-local"]:focus { outline: none; box-shadow: 
     }
     $("feedField").hidden = state.selectedCategory !== "feed";
     $("ultrasoundField").hidden = state.selectedCategory !== "ultrasound";
-    if (state.selectedCategory === "ultrasound") {
-      $("manualNote").textContent = "사진 없이 기록해요 — 아래 초음파 수치(임신 주수·BPD·AC·FL·EFW·심박수)와 메모가 저장돼요.";
+    var isUs = state.selectedCategory === "ultrasound";
+    if (isUs) {
+      $("manualNote").textContent = "사진 없이 기록해요 — 아래 초음파 수치(촬영 날짜·예상 주수(GA)·예상 출산일(EDD)·BPD·AC·FL·EFW·심박수)와 메모가 저장돼요.";
     } else {
       $("manualNote").textContent = "사진 없이 기록해요 — 아래 입력칸과 메모만 저장돼요.";
     }
-    updateUsPreview();
+    var hint = $("recTimeHint");
+    if (hint) {
+      hint.textContent = isUs ? "타임라인에 보이는 시각이에요 · 초음파 촬영일은 위 ‘촬영 날짜’에 따로 저장돼요" : "";
+      hint.hidden = !isUs;
+    }
+    if (isUs) syncBaseEddInputs();
+    updateExamGaUI();
   }
 
   /* ---------- 초음파 수치: 읽기 · 채우기 · 검증 ---------- */
 
   function readUltrasoundRaw() {
     var out = {};
-    for (var i = 0; i < US_INPUTS.length; i++) {
-      var v = $(US_INPUTS[i].id).value.trim();
-      out[US_INPUTS[i].key] = v === "" ? null : Number(v);
+    for (var i = 0; i < US_ALL_INPUTS.length; i++) {
+      var f = US_ALL_INPUTS[i];
+      var v = $(f.id).value.trim();
+      if (f.key === "exam_date" || f.key === "ultrasound_edd") {
+        out[f.key] = isValidYmd(v) ? parseYmd(v).ymd : null;
+      } else {
+        out[f.key] = v === "" ? null : Number(v);
+      }
     }
     return out;
   }
 
   function validateUltrasound() {
-    var out = { ga_weeks: null, ga_days: null, bpd_mm: null, ac_mm: null, fl_mm: null, efw_g: null, fetal_hr_bpm: null, error: null };
+    var out = { exam_date: null, ultrasound_edd: null, ga_weeks: null, ga_days: null, bpd_mm: null, ac_mm: null, fl_mm: null, efw_g: null, fetal_hr_bpm: null, error: null };
+    var ed = $("examDate").value.trim();
+    if (ed !== "") {
+      if (!isValidYmd(ed)) {
+        out.error = "촬영 날짜를 YYYY-MM-DD 형식으로 적어 주세요.";
+        return out;
+      }
+      out.exam_date = parseYmd(ed).ymd;
+    }
+    var ue = $("usEdd").value.trim();
+    if (ue !== "") {
+      if (!isValidYmd(ue)) {
+        out.error = "예상 출산일 (EDD)을 YYYY-MM-DD 형식으로 적어 주세요.";
+        return out;
+      }
+      out.ultrasound_edd = parseYmd(ue).ymd;
+    }
     var w = $("gaWeeks").value.trim();
     var d = $("gaDays").value.trim();
     if (w !== "") {
       var wn = Number(w);
       if (!isFinite(wn) || Math.floor(wn) !== wn || wn < 0 || wn > 45) {
-        out.error = "임신 주수(주)는 0~45 사이 정수로 적어 주세요.";
+        out.error = "예상 주수(주)는 0~45 사이 정수로 적어 주세요.";
         return out;
       }
       out.ga_weeks = wn;
@@ -1098,11 +1271,11 @@ textarea:focus, input[type="datetime-local"]:focus { outline: none; box-shadow: 
     if (d !== "") {
       var dn = Number(d);
       if (!isFinite(dn) || Math.floor(dn) !== dn || dn < 0 || dn > 6) {
-        out.error = "임신 주수(일)는 0~6 사이 정수로 적어 주세요.";
+        out.error = "예상 주수(일)는 0~6 사이 정수로 적어 주세요.";
         return out;
       }
       if (out.ga_weeks === null) {
-        out.error = "임신 주수는 주(0~45)를 먼저 적어 주세요.";
+        out.error = "예상 주수는 주(0~45)를 먼저 적어 주세요.";
         return out;
       }
       out.ga_days = dn;
@@ -1146,45 +1319,57 @@ textarea:focus, input[type="datetime-local"]:focus { outline: none; box-shadow: 
 
   function formatGa(r) {
     if (!r) return "";
-    var wk = r.ga_weeks;
-    if (wk === null || wk === undefined || wk === "" || !isFinite(Number(wk))) return "";
-    var s = Number(wk) + "주";
-    if (r.ga_days !== null && r.ga_days !== undefined && r.ga_days !== "" && isFinite(Number(r.ga_days))) {
-      s += " " + Number(r.ga_days) + "일";
-    }
-    return s;
+    return gaPairText(r.ga_weeks, r.ga_days);
   }
 
   function hasNum(v) {
     return v !== null && v !== undefined && v !== "" && isFinite(Number(v));
   }
 
+  // 저장된 기록은 저장 당시 계산한 actual_ga_* 를 쓰고, 방금 판독한 결과(res)는 기준 출산예정일로 바로 계산한다.
+  function recordActualGa(r) {
+    if (!r) return null;
+    if (hasNum(r.actual_ga_weeks)) {
+      return { weeks: Number(r.actual_ga_weeks), days: hasNum(r.actual_ga_days) ? Number(r.actual_ga_days) : 0 };
+    }
+    return computeGaFromExam(r.exam_date, getBaseEdd());
+  }
+
   function usDisplayList(r) {
+    // ② 초음파 사진에 표시된 예상값 (사진에 적힌 글자 그대로)
     return [
-      { name: "임신 주수 (GA)", value: formatGa(r) },
-      { name: "BPD (양두정경)", value: hasNum(r.bpd_mm) ? fmtNum(r.bpd_mm) + "mm" : "" },
-      { name: "AC (복부 둘레)", value: hasNum(r.ac_mm) ? fmtNum(r.ac_mm) + "mm" : "" },
-      { name: "FL (대퇴골 길이)", value: hasNum(r.fl_mm) ? fmtNum(r.fl_mm) + "mm" : "" },
-      { name: "EFW (예상 몸무게)", value: hasNum(r.efw_g) ? fmtNum(r.efw_g) + "g" : "" },
-      { name: "심박수 (bpm)", value: hasNum(r.fetal_hr_bpm) ? fmtNum(r.fetal_hr_bpm) + "bpm" : "" }
+      { name: "예상 주수 (GA)", short: "예상 주수", value: formatGa(r) },
+      { name: "예상 출산일 (EDD)", short: "예상 출산일", value: isValidYmd(r.ultrasound_edd) ? r.ultrasound_edd : "" },
+      { name: "BPD (양두정경)", short: "BPD", value: hasNum(r.bpd_mm) ? fmtNum(r.bpd_mm) + "mm" : "" },
+      { name: "AC (복부 둘레)", short: "AC", value: hasNum(r.ac_mm) ? fmtNum(r.ac_mm) + "mm" : "" },
+      { name: "FL (대퇴골 길이)", short: "FL", value: hasNum(r.fl_mm) ? fmtNum(r.fl_mm) + "mm" : "" },
+      { name: "EFW (예상 몸무게)", short: "EFW", value: hasNum(r.efw_g) ? fmtNum(r.efw_g) + "g" : "" },
+      { name: "심박수 (bpm)", short: "심박수", value: hasNum(r.fetal_hr_bpm) ? fmtNum(r.fetal_hr_bpm) + "bpm" : "" }
     ];
   }
 
   function formatUsFull(r) {
     var parts = [];
+    var actual = recordActualGa(r || {});
+    if (actual) parts.push("촬영일 기준 " + gaPairText(actual.weeks, actual.days));
     var list = usDisplayList(r || {});
     for (var i = 0; i < list.length; i++) {
-      if (list[i].value) parts.push(list[i].value);
+      if (!list[i].value) continue;
+      if (i === 0) parts.push("사진 예상 주수 " + list[i].value);
+      else if (i === 1) parts.push("사진 예상 출산일 " + list[i].value);
+      else parts.push(list[i].value);
     }
     return parts.join(" · ");
   }
 
   function formatUs(r) {
-    // 타임라인·배지용 짧은 표기: 임신 주수 + EFW + 심박수 (없으면 BPD·AC·FL)
+    // 타임라인·배지용 짧은 표기: 촬영일 기준 실제 주수 + 사진 예상 주수 + EFW + 심박수 (없으면 BPD·AC·FL)
     if (!r) return "";
     var parts = [];
+    var actual = recordActualGa(r);
     var ga = formatGa(r);
-    if (ga) parts.push(ga);
+    if (actual) parts.push(gaPairText(actual.weeks, actual.days) + " 촬영");
+    if (ga) parts.push(actual ? "사진 예상 " + ga : ga);
     if (hasNum(r.efw_g)) parts.push(fmtNum(r.efw_g) + "g");
     if (!parts.length) {
       if (hasNum(r.bpd_mm)) parts.push("BPD " + fmtNum(r.bpd_mm) + "mm");
@@ -1193,6 +1378,33 @@ textarea:focus, input[type="datetime-local"]:focus { outline: none; box-shadow: 
     }
     if (hasNum(r.fetal_hr_bpm)) parts.push(fmtNum(r.fetal_hr_bpm) + "bpm");
     return parts.join(" · ");
+  }
+
+  // ① 촬영일 기준 실제 주수 입력줄의 계산 결과·필요 안내를 갱신한다.
+  function updateExamGaUI() {
+    var calcEl = $("examGaCalc"), needEl = $("examGaNeed");
+    if (!calcEl || !needEl) return;
+    var examDate = $("examDate").value.trim();
+    if (!isValidYmd(examDate)) examDate = "";
+    var baseEdd = getBaseEdd();
+    var actual = computeGaFromExam(examDate, baseEdd);
+    if (actual) {
+      calcEl.textContent = gaPairText(actual.weeks, actual.days) + "째 촬영";
+      calcEl.className = "exam-ga-value";
+      needEl.hidden = true; needEl.textContent = "";
+    } else {
+      calcEl.textContent = "계산 전";
+      calcEl.className = "exam-ga-value missing";
+      var msg;
+      if (!examDate && !baseEdd) msg = "촬영 날짜와 기준 출산예정일을 넣으면 촬영일 기준 실제 주수를 계산해요.";
+      else if (!examDate) msg = "촬영 날짜를 넣으면 기준 출산예정일(" + baseEdd + ")로 실제 주수를 계산해요.";
+      else if (!baseEdd) msg = "기준 출산예정일을 넣으면 촬영일(" + examDate + ") 기준 실제 주수를 계산해요.";
+      else msg = "날짜 범위를 확인해 주세요. 촬영 날짜나 기준 출산예정일이 맞는지 봐 주세요.";
+      needEl.textContent = msg; needEl.hidden = false;
+    }
+    updateUsPreview();
+    var c = state.compose;
+    if (c && c.analysis && !c.analyzing && state.selectedCategory === "ultrasound") renderAnalysisArea();
   }
 
   function updateUsPreview() {
@@ -1213,8 +1425,8 @@ textarea:focus, input[type="datetime-local"]:focus { outline: none; box-shadow: 
 
   function updateFieldBadges() {
     var c = state.compose;
-    for (var i = 0; i < US_INPUTS.length; i++) {
-      var f = US_INPUTS[i];
+    for (var i = 0; i < US_ALL_INPUTS.length; i++) {
+      var f = US_ALL_INPUTS[i];
       var badge = $(f.badge);
       var input = $(f.id);
       if (!badge || !input) continue;
@@ -1241,9 +1453,12 @@ textarea:focus, input[type="datetime-local"]:focus { outline: none; box-shadow: 
     if (!c.fieldEdited) c.fieldEdited = {};
     if (!c.aiFilled) c.aiFilled = {};
     if (category === "ultrasound") {
-      for (var i = 0; i < US_INPUTS.length; i++) {
-        var f = US_INPUTS[i];
+      for (var i = 0; i < US_ALL_INPUTS.length; i++) {
+        var f = US_ALL_INPUTS[i];
         var val = res[f.key];
+        if (f.key === "exam_date" || f.key === "ultrasound_edd") {
+          val = isValidYmd(val) ? String(val).trim() : null;
+        }
         var el = $(f.id);
         if (val === null || val === undefined || val === "") {
           if (!c.fieldEdited[f.key]) { el.value = ""; c.aiFilled[f.key] = false; }
@@ -1312,30 +1527,56 @@ textarea:focus, input[type="datetime-local"]:focus { outline: none; box-shadow: 
     return best;
   }
 
+  function measureCellHTML(name, value, missingText) {
+    if (value) {
+      return '<div class="measure"><span class="m-k">' + esc(name) + '</span><span class="m-v">' + esc(value) + "</span></div>";
+    }
+    return '<div class="measure missing"><span class="m-k">' + esc(name) + '</span><span class="m-v">' + esc(missingText || "못 읽음") + "</span></div>";
+  }
+
   function usReadHTML(res) {
+    var examInput = $("examDate") ? $("examDate").value.trim() : "";
+    var examDate = isValidYmd(examInput) ? examInput : "";
+    var baseEdd = getBaseEdd();
+    var actual = computeGaFromExam(examDate, baseEdd);
+
     var list = usDisplayList(res);
-    var readCount = 0, missing = [], cells = "";
+    var printedCount = 0, missing = [], cells = "";
     for (var i = 0; i < list.length; i++) {
       var it = list[i];
       if (it.value) {
-        readCount++;
-        cells += '<div class="measure"><span class="m-k">' + esc(it.name) + '</span><span class="m-v">' + esc(it.value) + "</span></div>";
+        printedCount++;
+        cells += measureCellHTML(it.name, it.value);
       } else {
-        missing.push(String(it.name).split(" ")[0]);
-        cells += '<div class="measure missing"><span class="m-k">' + esc(it.name) + '</span><span class="m-v">못 읽음</span></div>';
+        missing.push(it.short || String(it.name).split(" ")[0]);
+        cells += measureCellHTML(it.name, "", "못 읽음");
       }
     }
-    if (!readCount) {
+    if (!printedCount && !examDate) {
       return '<div class="us-read"><div class="us-read-head"><strong>AI가 사진에서 초음파 수치를 읽지 못했어요</strong>' +
         '<span class="quiet small">지어내지 않고 입력칸을 비워 두었어요 — 직접 입력해 주세요</span></div></div>';
     }
+
+    var actualCells = measureCellHTML("촬영 날짜", examDate, "못 읽음") +
+      measureCellHTML("촬영일 기준 실제 주수", actual ? gaPairText(actual.weeks, actual.days) + "째 촬영" : "", "계산 전");
+    var need = "";
+    if (!actual) {
+      if (!examDate && !baseEdd) need = "촬영 날짜를 읽지 못했어요. 아래 ‘촬영 날짜’와 ‘기준 출산예정일’을 직접 입력해 주세요.";
+      else if (!examDate) need = "촬영 날짜를 읽지 못했어요. 아래 ‘촬영 날짜’에 직접 입력해 주세요.";
+      else if (!baseEdd) need = "기준 출산예정일을 입력하면 촬영일 기준 실제 주수를 계산해요.";
+      else need = "날짜 범위를 확인해 주세요. 촬영 날짜와 기준 출산예정일이 맞는지 봐 주세요.";
+    }
     var html = '<div class="us-read"><div class="us-read-head"><strong>AI가 사진에서 읽은 값</strong>' +
       '<span class="quiet small">아래 입력칸에 자동으로 채웠어요 — 사진과 비교해 확인·수정 후 저장하세요</span></div>' +
-      '<div class="measure-grid">' + cells + "</div>";
-    if (missing.length) {
-      html += '<p class="inline-note small">못 읽은 항목(' + esc(missing.join(", ")) + ')은 비워 두었어요. 직접 입력해 주세요.</p>';
-    }
-    html += "</div>";
+      '<div class="us-block us-block-actual"><p class="us-block-title">① 촬영일 기준 실제 주수</p>' +
+      '<div class="measure-grid">' + actualCells + "</div>" +
+      (baseEdd ? '<p class="small quiet">기준 출산예정일 ' + esc(baseEdd) + " 기준</p>" : "") +
+      (need ? '<p class="inline-note small">' + esc(need) + "</p>" : "") +
+      "</div>" +
+      '<div class="us-block us-block-printed"><p class="us-block-title">② 초음파 사진에 표시된 예상값</p>' +
+      '<div class="measure-grid">' + cells + "</div>" +
+      (missing.length ? '<p class="inline-note small">못 읽은 항목(' + esc(missing.join(", ")) + ')은 비워 두었어요. 직접 입력해 주세요.</p>' : "") +
+      "</div></div>";
     return html;
   }
 
@@ -1437,7 +1678,7 @@ textarea:focus, input[type="datetime-local"]:focus { outline: none; box-shadow: 
     $("composeError").textContent = "";
     $("memo").value = "";
     $("feedMl").value = "";
-    for (var i = 0; i < US_INPUTS.length; i++) $(US_INPUTS[i].id).value = "";
+    for (var i = 0; i < US_ALL_INPUTS.length; i++) $(US_ALL_INPUTS[i].id).value = "";
     $("usPreview").hidden = true;
     syncMlChips("");
     updateFieldBadges();
@@ -1599,13 +1840,15 @@ textarea:focus, input[type="datetime-local"]:focus { outline: none; box-shadow: 
         ml = n;
       }
     }
-    var us = { ga_weeks: null, ga_days: null, bpd_mm: null, ac_mm: null, fl_mm: null, efw_g: null, fetal_hr_bpm: null };
+    var us = { exam_date: null, ultrasound_edd: null, ga_weeks: null, ga_days: null, bpd_mm: null, ac_mm: null, fl_mm: null, efw_g: null, fetal_hr_bpm: null };
     if (cat === "ultrasound") {
       var checked = validateUltrasound();
       if (checked.error) {
         showComposeError(checked.error);
         return;
       }
+      us.exam_date = checked.exam_date;
+      us.ultrasound_edd = checked.ultrasound_edd;
       us.ga_weeks = checked.ga_weeks;
       us.ga_days = checked.ga_days;
       us.bpd_mm = checked.bpd_mm;
@@ -1614,6 +1857,8 @@ textarea:focus, input[type="datetime-local"]:focus { outline: none; box-shadow: 
       us.efw_g = checked.efw_g;
       us.fetal_hr_bpm = checked.fetal_hr_bpm;
     }
+    var baseEdd = getBaseEdd();
+    var actualGa = cat === "ultrasound" ? computeGaFromExam(us.exam_date, baseEdd) : null;
     var tv = $("recTime").value;
     var d = tv ? new Date(tv) : new Date();
     if (isNaN(d.getTime())) d = new Date();
@@ -1626,8 +1871,14 @@ textarea:focus, input[type="datetime-local"]:focus { outline: none; box-shadow: 
       date: ymd(d),
       category: cat,
       feed_ml: ml,
+      exam_date: us.exam_date,
+      actual_ga_weeks: actualGa ? actualGa.weeks : null,
+      actual_ga_days: actualGa ? actualGa.days : null,
+      exam_ga_label: actualGa ? gaPairText(actualGa.weeks, actualGa.days) : "",
+      base_edd: cat === "ultrasound" ? (baseEdd || null) : null,
       ga_weeks: us.ga_weeks,
       ga_days: us.ga_days,
+      ultrasound_edd: us.ultrasound_edd,
       bpd_mm: us.bpd_mm,
       ac_mm: us.ac_mm,
       fl_mm: us.fl_mm,
@@ -1830,15 +2081,23 @@ textarea:focus, input[type="datetime-local"]:focus { outline: none; box-shadow: 
     var an = r.analysis;
     var usHTML = "";
     if (r.category === "ultrasound") {
+      var examDate = isValidYmd(r.exam_date) ? r.exam_date : "";
+      var actual = recordActualGa(r);
+      var actualCells = measureCellHTML("촬영 날짜", examDate, "기록 없음") +
+        measureCellHTML("촬영일 기준 실제 주수", actual ? gaPairText(actual.weeks, actual.days) + "째 촬영" : "", "계산 안 됨");
       var list = usDisplayList(r);
       var cells = "";
       for (var k = 0; k < list.length; k++) {
         if (!list[k].value) continue;
-        cells += '<div class="measure"><span class="m-k">' + esc(list[k].name) + '</span><span class="m-v">' + esc(list[k].value) + "</span></div>";
+        cells += measureCellHTML(list[k].name, list[k].value);
       }
-      if (cells) {
+      if (examDate || actual || cells) {
         usHTML = '<div class="us-read"><div class="us-read-head"><strong>초음파 수치</strong>' +
-          '<span class="quiet small">확인·저장한 값</span></div><div class="measure-grid">' + cells + "</div></div>";
+          '<span class="quiet small">확인·저장한 값</span></div>' +
+          '<div class="us-block"><p class="us-block-title">① 촬영일 기준 실제 주수</p><div class="measure-grid">' + actualCells + "</div>" +
+          (r.base_edd ? '<p class="small quiet">기준 출산예정일 ' + esc(r.base_edd) + " 기준</p>" : "") + "</div>" +
+          '<div class="us-block"><p class="us-block-title">② 초음파 사진에 표시된 예상값</p><div class="measure-grid">' + cells + "</div></div>" +
+          "</div>";
       }
     }
     if (!an) {
@@ -1966,7 +2225,7 @@ textarea:focus, input[type="datetime-local"]:focus { outline: none; box-shadow: 
     }
   }
 
-  var CSV_COLS = ["id", "date", "time", "category", "category_label", "feed_ml", "ga_weeks", "ga_days", "bpd_mm", "ac_mm", "fl_mm", "efw_g", "fetal_hr_bpm", "confidence", "flags", "summary", "memo"];
+  var CSV_COLS = ["id", "date", "time", "category", "category_label", "feed_ml", "exam_date", "actual_ga_weeks", "actual_ga_days", "exam_ga_label", "ga_weeks", "ga_days", "ultrasound_edd", "bpd_mm", "ac_mm", "fl_mm", "efw_g", "fetal_hr_bpm", "confidence", "flags", "summary", "memo"];
 
   function csvCell(v) {
     var s = (v === null || v === undefined) ? "" : String(v);
@@ -1991,7 +2250,7 @@ textarea:focus, input[type="datetime-local"]:focus { outline: none; box-shadow: 
       }
       var row = [
         r.id, r.date, fmtTime(r.ts), r.category, cat.label,
-        r.feed_ml, r.ga_weeks, r.ga_days, r.bpd_mm, r.ac_mm, r.fl_mm, r.efw_g, r.fetal_hr_bpm,
+        r.feed_ml, r.exam_date, r.actual_ga_weeks, r.actual_ga_days, r.exam_ga_label, r.ga_weeks, r.ga_days, r.ultrasound_edd, r.bpd_mm, r.ac_mm, r.fl_mm, r.efw_g, r.fetal_hr_bpm,
         an.confidence || "", flagText, an.summary || "", r.memo || ""
       ];
       var cells = [];
@@ -2106,6 +2365,20 @@ textarea:focus, input[type="datetime-local"]:focus { outline: none; box-shadow: 
       })(US_INPUTS[i]);
     }
 
+    for (var j = 0; j < US_DATE_INPUTS.length; j++) {
+      (function (f) {
+        $(f.id).addEventListener("input", function () {
+          if (state.compose) state.compose.fieldEdited[f.key] = true;
+          updateFieldBadges();
+          updateExamGaUI();
+          $("composeError").hidden = true;
+        });
+      })(US_DATE_INPUTS[j]);
+    }
+
+    $("baseEdd").addEventListener("change", function (e) { saveBaseEdd(e.target.value); });
+    $("baseEddInline").addEventListener("change", function (e) { saveBaseEdd(e.target.value); });
+
     $("saveBtn").addEventListener("click", onSave);
     $("cancelBtn").addEventListener("click", function () { closeCompose(); });
 
@@ -2182,11 +2455,14 @@ textarea:focus, input[type="datetime-local"]:focus { outline: none; box-shadow: 
     renderCategoryChips();
     updateCaptureHint();
     renderMlChips();
+    syncBaseEddInputs();
+    renderBaseEddStatus();
     loadLocalRecords();
     renderSummary();
     renderTimeline();
     renderStorageInfo();
     updateFieldBadges();
+    updateExamGaUI();
     bindEvents();
     checkHealth();
   }
