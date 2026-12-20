@@ -97,7 +97,20 @@ ul, ol { padding: 0; list-style: none; }
 .app > * { min-width: 0; }
 
 /* 머리말 */
-.top { display: flex; align-items: center; padding: 4px 2px 0; }
+.top { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 4px 2px 0; }
+.top-actions { display: flex; align-items: center; gap: 6px; flex: none; }
+.sync-pill {
+  display: inline-flex; align-items: center; padding: 4px 9px; border-radius: 999px;
+  background: var(--fill); color: var(--quiet); font-size: 11.5px; font-weight: 700; white-space: nowrap;
+}
+.sync-pill.syncing { background: var(--amber-bg); color: var(--amber); }
+.sync-pill.ok { background: var(--green-bg); color: var(--green); }
+.sync-pill.offline { background: var(--red-bg); color: var(--red); }
+.lock-btn {
+  min-height: 44px; padding: 6px 10px; border-radius: 12px;
+  background: var(--fill); color: var(--text); font-size: 12.5px; font-weight: 700; white-space: nowrap;
+}
+.lock-btn:active { transform: scale(.96); }
 .brand { display: flex; align-items: center; gap: 10px; min-width: 0; }
 .mark { width: 38px; height: 38px; flex: none; }
 .brand-text { min-width: 0; }
@@ -471,6 +484,27 @@ textarea:focus, input[type="datetime-local"]:focus, input[type="date"]:focus { o
 }
 .toast.show { opacity: 1; transform: translate(-50%, 0); }
 
+/* 가족 비밀번호 잠금 화면 */
+.auth { display: flex; flex-direction: column; gap: 14px; padding: 26px 18px; margin-top: 18px; }
+.auth-emoji { font-size: 46px; line-height: 1; text-align: center; }
+.auth-title { font-family: Jua, Pretendard, sans-serif; font-size: 22px; font-weight: 400; text-align: center; }
+.auth-box { display: flex; flex-direction: column; gap: 10px; align-items: stretch; }
+.auth-lead { font-size: 15px; line-height: 1.5; text-align: center; }
+.auth-loading { display: flex; align-items: center; justify-content: center; gap: 10px; min-height: 44px; }
+.pass-input {
+  width: 100%; min-height: 52px; border: 0; border-radius: var(--radius-in);
+  background: var(--fill); color: var(--text); padding: 12px 14px;
+  font-size: 18px; font-weight: 700; letter-spacing: .12em; text-align: center;
+  -webkit-appearance: none; appearance: none;
+}
+.pass-input:focus { outline: none; box-shadow: 0 0 0 2px var(--key); }
+.env-url { word-break: break-all; text-align: center; font-size: 11px; }
+.text-link {
+  min-height: 44px; padding: 6px 4px; color: var(--key-text-soft);
+  font-size: 12.5px; font-weight: 700; text-decoration: underline;
+}
+body.bv-locked .app > *:not(#authScreen) { display: none !important; }
+
 /* 넓은 화면: 왼쪽 오늘·기록·보관함, 오른쪽 타임라인 */
 @media (min-width: 860px) {
   html[data-wide] .app {
@@ -480,6 +514,7 @@ textarea:focus, input[type="datetime-local"]:focus, input[type="date"]:focus { o
     grid-template-areas:
       "top top"
       "banner banner"
+      "migrate migrate"
       "edd timeline"
       "today timeline"
       "capture timeline"
@@ -491,6 +526,7 @@ textarea:focus, input[type="datetime-local"]:focus, input[type="date"]:focus { o
   }
   html[data-wide] .top { grid-area: top; }
   html[data-wide] .banner { grid-area: banner; }
+  html[data-wide] #migrateBanner { grid-area: migrate; }
   html[data-wide] .edd { grid-area: edd; }
   html[data-wide] .today { grid-area: today; }
   html[data-wide] .capture { grid-area: capture; }
@@ -498,6 +534,7 @@ textarea:focus, input[type="datetime-local"]:focus, input[type="date"]:focus { o
   html[data-wide] .data { grid-area: data; }
   html[data-wide] .timeline { grid-area: timeline; }
   html[data-wide] .foot { grid-area: foot; }
+  html[data-wide] body.bv-locked .app { display: flex; flex-direction: column; max-width: 560px; }
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -509,7 +546,7 @@ textarea:focus, input[type="datetime-local"]:focus, input[type="date"]:focus { o
 }
 </style>
 </head>
-<body>
+<body class="bv-locked">
 <div class="app">
   <header class="top">
     <div class="brand">
@@ -524,11 +561,46 @@ textarea:focus, input[type="datetime-local"]:focus, input[type="date"]:focus { o
         <p class="date-line"><span id="dateLabel">오늘</span><span aria-hidden="true">·</span><span id="dueLabel"></span></p>
       </div>
     </div>
+    <div class="top-actions">
+      <span id="syncPill" class="sync-pill" hidden></span>
+      <button class="lock-btn" id="lockBtn" type="button" hidden>🔒 잠그기</button>
+    </div>
   </header>
+
+  <section id="authScreen" class="auth card" aria-live="polite">
+    <div class="auth-emoji" aria-hidden="true">🌰</div>
+    <h2 class="auth-title">밤톨이의 하루</h2>
+
+    <div id="authLoading" class="auth-box">
+      <div class="auth-loading"><span class="spinner" aria-hidden="true"></span><span class="small quiet">잠금 상태를 확인하고 있어요…</span></div>
+    </div>
+
+    <form id="lockForm" class="auth-box" hidden autocomplete="off">
+      <p class="auth-lead">소중한 기록은 가족만 봐요<br><strong>가족 비밀번호</strong>를 입력해 주세요</p>
+      <label class="sr-only" for="passcodeInput">가족 비밀번호</label>
+      <input id="passcodeInput" class="pass-input" type="password" inputmode="text" autocomplete="off" enterkeyhint="go" placeholder="가족 비밀번호" maxlength="128">
+      <p id="lockError" class="error-text" role="alert" hidden></p>
+      <button id="lockSubmit" class="key-btn" type="submit">열기</button>
+    </form>
+
+    <div id="setupBox" class="auth-box" hidden>
+      <p class="auth-lead"><strong>Vercel에서 가족 비밀번호(APP_PASSCODE)만 설정하면 바로 열려요!</strong></p>
+      <p class="small quiet">Vercel 프로젝트 → Settings → Environment Variables에 <strong>APP_PASSCODE</strong>를 추가하고 Redeploy하면 돼요. 설정하기 전에는 기록·AI 판독이 모두 잠겨 있어요.</p>
+      <button id="openEnvBtn" class="key-btn" type="button">Vercel 환경변수 페이지 열기</button>
+      <p class="small quiet env-url" id="envUrlText"></p>
+      <button id="recheckAuth" class="plain-btn" type="button">설정했어요 · 다시 확인</button>
+    </div>
+
+    <div id="offlineBox" class="auth-box" hidden>
+      <p class="auth-lead"><strong>서버에 연결하지 못했어요</strong></p>
+      <p class="small quiet">인터넷 연결을 확인한 뒤 다시 시도해 주세요.</p>
+      <button id="retryConnect" class="key-btn" type="button">다시 연결</button>
+    </div>
+  </section>
 
   <section class="edd card" aria-labelledby="eddTitle">
     <h2 class="sec-title sec-title-sm" id="eddTitle">기준 출산예정일</h2>
-    <p class="small quiet">한 번 입력하면 이 기기에만 저장돼요 · 오늘 D-day와 초음파 촬영일 기준 실제 주수를 계산해요</p>
+    <p class="small quiet">한 번 입력하면 가족 기기에 함께 저장돼요 · 오늘 D-day와 초음파 촬영일 기준 실제 주수를 계산해요</p>
     <div class="edd-input-row">
       <label class="field-label" for="baseEdd">기준 출산예정일 (EDD)</label>
       <input id="baseEdd" type="date" aria-label="기준 출산예정일 (EDD)">
@@ -537,6 +609,7 @@ textarea:focus, input[type="datetime-local"]:focus, input[type="date"]:focus { o
   </section>
 
   <div id="serviceBanner" class="banner" role="status" aria-live="polite" hidden></div>
+  <div id="migrateBanner" class="banner banner-warn" role="status" aria-live="polite" hidden></div>
 
   <section class="today card" aria-label="오늘 요약">
     <div class="today-lead">
@@ -730,14 +803,14 @@ textarea:focus, input[type="datetime-local"]:focus, input[type="date"]:focus { o
 
   <section class="data card" aria-labelledby="dataTitle">
     <h2 class="sec-title" id="dataTitle">내 기록 보관함</h2>
-    <p class="small quiet">기록과 썸네일은 이 브라우저(localStorage)에만 저장돼요. 브라우저 데이터를 지우면 기록도 사라지니 가끔 내보내 두세요.</p>
+    <p class="small quiet">기록과 썸네일은 가족 클라우드(Neon Postgres)에 저장되고, 이 기기의 브라우저(localStorage)에도 복사본을 둬서 바로 보여요. 가끔 JSON으로 내보내 두면 더 안심이에요.</p>
     <div class="data-actions">
       <button class="plain-btn" id="exportJson" type="button">JSON 백업</button>
       <button class="plain-btn" id="exportCsv" type="button">CSV 내보내기</button>
       <button class="plain-btn danger-ghost" id="clearAll" type="button">전체 삭제</button>
     </div>
     <div class="confirm-row" id="clearConfirm" hidden>
-      <span>이 기기의 기록을 모두 지울까요? 되돌릴 수 없어요.</span>
+      <span>모든 기기의 기록(클라우드 포함)을 모두 지울까요? 되돌릴 수 없어요.</span>
       <button class="danger-btn" id="clearYes" type="button">모두 지우기</button>
       <button class="plain-btn" id="clearNo" type="button">취소</button>
     </div>
@@ -748,7 +821,8 @@ textarea:focus, input[type="datetime-local"]:focus, input[type="date"]:focus { o
     <p><strong>꼭 알아 두세요</strong> — 이 앱은 의료기기가 아니에요. AI 판독은 사진에서 보이는 글자·색을 참고용으로 1차 확인하는 것이며, 진단·치료 결정이 아니에요.</p>
     <p>초음파 수치(촬영 날짜·예상 주수(GA)·예상 출산일(EDD)·BPD·AC·FL·EFW·심박수)는 AI가 사진에서 읽지 못한 값을 지어내지 않고 비워 둬요. 촬영일 기준 실제 주수는 내가 넣은 기준 출산예정일로 계산한 참고값이에요. 저장 전에 사진과 비교해 확인·수정해 주세요. 수치는 담당 산부인과 선생님 안내를 기준으로 해 주세요.</p>
     <p>아기가 아파 보이거나 대변·피부 이상이 걱정되면 앱 결과와 상관없이 소아과에 상담하세요.</p>
-    <p><strong>개인정보</strong> — 업로드한 사진은 AI 판독을 위해 Google Gemini API로 전송되며, 판독 직후 서버에 저장하지 않아요. 판독 결과와 썸네일은 이 기기의 브라우저(localStorage)에만 저장되고, ‘내 기록 보관함’에서 언제든 내보내거나 지울 수 있어요.</p>
+    <p><strong>개인정보</strong> — 업로드한 사진은 AI 판독을 위해 Google Gemini API로 전송되며, 판독 직후 서버에 저장하지 않아요. 판독 결과·기록·썸네일은 가족 비밀번호로 잠긴 클라우드 데이터베이스(Neon Postgres)에 저장되어 가족의 다른 기기에서도 함께 보여요. 이 기기의 브라우저(localStorage)에는 복사본만 두며, ‘내 기록 보관함’에서 언제든 내보내거나 지울 수 있어요.</p>
+    <p><button class="text-link" id="lockBtnFoot" type="button" hidden>이 기기 잠그기 · 로그아웃</button></p>
   </footer>
 </div>
 
@@ -767,6 +841,11 @@ textarea:focus, input[type="datetime-local"]:focus, input[type="date"]:focus { o
   };
   var LS_EDD_KEY = "bvweb.edd";
   var LS_PREFIX = "bvweb.rec:";
+  var LS_TOKEN_KEY = "bvweb.token";
+  var LS_SYNCED_KEY = "bvweb.synced";
+  var ENV_PAGE_HOST = "vercel.com/sne12345s-projects/baby-vision-web/settings/environment-variables";
+  var ENV_PAGE_URL = "https:" + "//" + ENV_PAGE_HOST;
+  var REFRESH_THROTTLE_MS = 20000;
   var MAX_SIDE = 1024;
   var JPEG_QUALITY = 0.78;
   var THUMB_SIDE = 160;
@@ -805,7 +884,9 @@ textarea:focus, input[type="datetime-local"]:focus, input[type="date"]:focus { o
     justAddedId: null,
     lastSumMl: 0,
     range: "today",
-    service: { checked: false, reachable: null, configured: null, model: "" }
+    service: { checked: false, reachable: null, configured: null, model: "", dbConfigured: null, passcodeConfigured: null },
+    auth: { checked: false, mode: "loading", authenticated: false, passcodeConfigured: null, dbConfigured: false, authRequired: true },
+    cloud: { dbMode: "local", syncing: false, migrating: false, serverEdd: "", lastSyncAt: 0 }
   };
 
   /* ---------- 기본 도우미 ---------- */
@@ -864,7 +945,7 @@ textarea:focus, input[type="datetime-local"]:focus, input[type="date"]:focus { o
     } catch (e) { return ""; }
   }
 
-  function saveBaseEdd(v) {
+  function cacheBaseEdd(v) {
     var clean = isValidYmd(v) ? parseYmd(v).ymd : "";
     try {
       if (clean) localStorage.setItem(LS_EDD_KEY, clean);
@@ -874,6 +955,29 @@ textarea:focus, input[type="datetime-local"]:focus, input[type="date"]:focus { o
     renderHeader();
     renderBaseEddStatus();
     updateExamGaUI();
+  }
+
+  function saveBaseEdd(v) {
+    var clean = isValidYmd(v) ? parseYmd(v).ymd : "";
+    cacheBaseEdd(clean);
+    if (state.auth.mode !== "app" || !state.auth.dbConfigured) return;
+    setSyncPill("syncing", "☁️ 클라우드에 저장 중…");
+    apiFetch("api/settings", { method: "PUT", body: { base_edd: clean } }).then(function () {
+      state.cloud.serverEdd = clean;
+      state.cloud.dbMode = "cloud";
+      setSyncPill("ok", "☁️ 클라우드 동기화됨");
+      renderMigrateBanner();
+    }).catch(function (err) {
+      if (err && err.code === "unauthorized") return;
+      if (err && err.code === "db_not_configured") {
+        state.auth.dbConfigured = false; state.cloud.dbMode = "local";
+        setSyncPill("", "📱 이 기기에만 저장");
+        return;
+      }
+      setSyncPill("offline", "⚠️ 오프라인 · 이 기기에 저장됨");
+      showToast("기준 출산예정일을 클라우드에 저장하지 못했어요 — 인터넷 연결 후 위 배너로 올려 주세요");
+      renderMigrateBanner();
+    });
   }
 
   function syncBaseEddInputs() {
@@ -886,7 +990,7 @@ textarea:focus, input[type="datetime-local"]:focus, input[type="date"]:focus { o
     var el = $("baseEddStatus");
     if (!el) return;
     var v = getBaseEdd();
-    if (!v) { el.textContent = "아직 비어 있어요 · 한 번 입력하면 이 기기에 저장돼요"; return; }
+    if (!v) { el.textContent = "아직 비어 있어요 · 입력하면 가족 기기에 함께 저장돼요"; return; }
     var p = parseYmd(v);
     var now = new Date();
     var diff = Math.round((p.utc - Date.UTC(now.getFullYear(), now.getMonth(), now.getDate())) / 86400000);
@@ -977,6 +1081,351 @@ textarea:focus, input[type="datetime-local"]:focus, input[type="date"]:focus { o
     t.classList.add("show");
     clearTimeout(toastTimer);
     toastTimer = setTimeout(function () { t.classList.remove("show"); }, 2800);
+  }
+
+  /* ---------- 가족 비밀번호 잠금 · 클라우드 동기화 도우미 ---------- */
+
+  function getToken() {
+    try { return localStorage.getItem(LS_TOKEN_KEY) || ""; } catch (e) { return ""; }
+  }
+
+  function setToken(t) {
+    try {
+      if (t) localStorage.setItem(LS_TOKEN_KEY, t);
+      else localStorage.removeItem(LS_TOKEN_KEY);
+    } catch (e) {}
+  }
+
+  function withAuth(extra) {
+    var h = {};
+    if (extra) {
+      for (var k in extra) {
+        if (Object.prototype.hasOwnProperty.call(extra, k)) h[k] = extra[k];
+      }
+    }
+    var t = getToken();
+    if (t) h["X-App-Token"] = t;
+    return h;
+  }
+
+  function apiFetch(path, opts) {
+    opts = opts || {};
+    var headers = withAuth(opts.headers || {});
+    var init = { method: opts.method || "GET", headers: headers, credentials: "same-origin", cache: "no-store" };
+    if (opts.body !== undefined) {
+      headers["Content-Type"] = "application/json";
+      init.body = JSON.stringify(opts.body);
+    }
+    return fetch(path, init).then(function (res) {
+      return res.text().then(function (txt) {
+        var data = null;
+        try { data = txt ? JSON.parse(txt) : null; } catch (e) { data = null; }
+        if (res.status === 401 && state.auth.mode === "app") handleUnauthorized();
+        if (!res.ok || !data || data.ok === false) {
+          var code = (data && (data.code || data.error)) || ("http_" + res.status);
+          var msg = "";
+          if (data && typeof data.message === "string") msg = data.message;
+          else if (data && typeof data.error === "string" && data.error.indexOf(" ") > 0) msg = data.error;
+          if (!msg) msg = "요청에 실패했어요 (HTTP " + res.status + ")";
+          var err = makeErr(code, msg);
+          err.status = res.status;
+          throw err;
+        }
+        return data;
+      });
+    });
+  }
+
+  function getSyncedIds() {
+    try {
+      var raw = localStorage.getItem(LS_SYNCED_KEY);
+      var arr = raw ? JSON.parse(raw) : [];
+      var out = {};
+      if (arr && arr.length) for (var i = 0; i < arr.length; i++) out[arr[i]] = true;
+      return out;
+    } catch (e) { return {}; }
+  }
+
+  function saveSyncedIds(map) {
+    try {
+      var arr = [];
+      for (var k in map) if (Object.prototype.hasOwnProperty.call(map, k) && map[k]) arr.push(k);
+      localStorage.setItem(LS_SYNCED_KEY, JSON.stringify(arr));
+    } catch (e) {}
+  }
+
+  function markSynced(id) {
+    if (!id) return;
+    var m = getSyncedIds();
+    m[id] = true;
+    saveSyncedIds(m);
+  }
+
+  function unmarkSynced(id) {
+    if (!id) return;
+    var m = getSyncedIds();
+    delete m[id];
+    saveSyncedIds(m);
+  }
+
+  function localOnlyRecords() {
+    var synced = getSyncedIds();
+    var out = [];
+    state.records.forEach(function (rec, id) { if (!synced[id]) out.push(rec); });
+    return out;
+  }
+
+  function pendingBaseEdd() {
+    var localEdd = getBaseEdd();
+    if (!localEdd) return "";
+    if (state.cloud.serverEdd === localEdd) return "";
+    return localEdd;
+  }
+
+  function setSyncPill(kind, text) {
+    var el = $("syncPill");
+    if (!el) return;
+    if (!text) { el.hidden = true; el.textContent = ""; el.className = "sync-pill"; return; }
+    el.className = "sync-pill" + (kind ? " " + kind : "");
+    el.textContent = text;
+    el.hidden = false;
+  }
+
+  function setAuthMode(mode) {
+    state.auth.mode = mode;
+    var locked = mode !== "app";
+    try { document.body.classList.toggle("bv-locked", locked); } catch (e) {}
+    $("authScreen").hidden = !locked;
+    $("authLoading").hidden = mode !== "loading";
+    $("lockForm").hidden = mode !== "lock";
+    $("setupBox").hidden = mode !== "setup";
+    $("offlineBox").hidden = mode !== "offline";
+    $("lockBtn").hidden = locked;
+    $("lockBtnFoot").hidden = locked;
+    if (mode === "lock") {
+      try { setTimeout(function () { $("passcodeInput").focus(); }, 60); } catch (e) {}
+    }
+  }
+
+  function handleUnauthorized() {
+    setToken("");
+    state.auth.authenticated = false;
+    setSyncPill("", "");
+    setAuthMode("lock");
+  }
+
+  function renderMigrateBanner() {
+    var el = $("migrateBanner");
+    if (!el) return;
+    if (state.auth.mode !== "app" || state.cloud.dbMode !== "cloud") { el.hidden = true; el.innerHTML = ""; return; }
+    var pending = localOnlyRecords();
+    var eddPending = pendingBaseEdd();
+    if (!pending.length && !eddPending) { el.hidden = true; el.innerHTML = ""; return; }
+    var parts = [];
+    if (pending.length) parts.push("기록 " + pending.length + "개");
+    if (eddPending) parts.push("기준 출산예정일 " + eddPending);
+    var label = pending.length
+      ? ("이 기기에 남아 있는 기록 " + pending.length + "개를 DB로 올리기")
+      : "이 기기의 기준 출산예정일을 DB에 저장하기";
+    el.className = "banner banner-warn";
+    el.innerHTML = "<strong>☁️ 다른 기기와 함께 보려면 한 번만 올려 주세요</strong><p>" + esc(parts.join(" · ")) +
+      "이(가) 아직 클라우드(Neon DB)에 없어요. 이 기기에만 남아 있어요.</p>" +
+      '<button type="button" class="mini-btn" id="migrateBtn">' + esc(label) + "</button>";
+    el.hidden = false;
+  }
+
+  function syncFromCloud(opts) {
+    opts = opts || {};
+    if (state.auth.mode !== "app") return Promise.resolve(false);
+    if (!state.auth.dbConfigured) {
+      state.cloud.dbMode = "local";
+      setSyncPill("", "📱 이 기기에만 저장");
+      renderAllLists(); renderStorageInfo(); renderMigrateBanner();
+      return Promise.resolve(false);
+    }
+    setSyncPill("syncing", "☁️ 클라우드 동기화 중…");
+    return apiFetch("api/records").then(function (data) {
+      var serverRecords = (data && Array.isArray(data.records)) ? data.records : [];
+      var settings = (data && data.settings) || {};
+      var serverIds = {};
+      for (var i = 0; i < serverRecords.length; i++) {
+        var r = serverRecords[i];
+        if (!r || !r.id || !CATS[r.category] || !r.ts) continue;
+        serverIds[r.id] = true;
+        state.records.set(r.id, r);
+        persistRecord(r);
+        markSynced(r.id);
+      }
+      // 서버에서 지워진 '이미 동기화됐던' 기록은 이 기기 캐시에서도 정리(아직 안 올라간 기록은 남김)
+      var syncedIds = getSyncedIds();
+      var toDrop = [];
+      state.records.forEach(function (rec, id) {
+        if (!serverIds[id] && syncedIds[id]) toDrop.push(id);
+      });
+      for (var d = 0; d < toDrop.length; d++) {
+        state.records.delete(toDrop[d]);
+        unmarkSynced(toDrop[d]);
+        try { localStorage.removeItem(LS_PREFIX + toDrop[d]); } catch (e) {}
+      }
+      state.cloud.serverEdd = isValidYmd(settings.base_edd) ? parseYmd(settings.base_edd).ymd : "";
+      if (state.cloud.serverEdd && getBaseEdd() !== state.cloud.serverEdd) cacheBaseEdd(state.cloud.serverEdd);
+      state.cloud.dbMode = "cloud";
+      state.cloud.lastSyncAt = Date.now();
+      setSyncPill("ok", "☁️ 클라우드 동기화됨");
+      renderAllLists(); renderStorageInfo(); renderMigrateBanner();
+      return true;
+    }).catch(function (err) {
+      if (err && err.code === "unauthorized") return false;
+      if (err && err.code === "db_not_configured") {
+        state.auth.dbConfigured = false;
+        state.cloud.dbMode = "local";
+        setSyncPill("", "📱 이 기기에만 저장");
+        renderAllLists(); renderStorageInfo(); renderMigrateBanner();
+        return false;
+      }
+      setSyncPill("offline", "⚠️ 오프라인 · 이 기기에 저장 중");
+      if (!opts.silent) showToast("클라우드에 연결하지 못했어요 — 이 기기에 저장된 기록을 보여줘요");
+      renderAllLists(); renderStorageInfo(); renderMigrateBanner();
+      return false;
+    });
+  }
+
+  function enterApp() {
+    setAuthMode("app");
+    renderMigrateBanner();
+    return syncFromCloud({ silent: false });
+  }
+
+  function refreshAuthState() {
+    setAuthMode("loading");
+    return fetch("api/auth/me", { cache: "no-store", credentials: "same-origin" }).then(function (res) {
+      return res.json().then(function (data) {
+        if (!res.ok || !data || data.ok === false) throw new Error("bad_auth_me");
+        state.auth.checked = true;
+        state.auth.passcodeConfigured = data.passcode_configured !== false;
+        state.auth.authenticated = !!data.authenticated;
+        state.auth.dbConfigured = !!data.db_configured;
+        state.auth.authRequired = data.auth_required !== false;
+        if (!state.auth.passcodeConfigured) { setAuthMode("setup"); return; }
+        if (!state.auth.authenticated) { setAuthMode("lock"); return; }
+        enterApp();
+      });
+    }).catch(function () {
+      state.auth.checked = true;
+      state.auth.mode = "offline";
+      setAuthMode("offline");
+    });
+  }
+
+  function submitLock(e) {
+    if (e && e.preventDefault) e.preventDefault();
+    var input = $("passcodeInput");
+    var errEl = $("lockError");
+    var btn = $("lockSubmit");
+    var val = (input.value || "").trim();
+    errEl.hidden = true; errEl.textContent = "";
+    if (!val) { errEl.textContent = "가족 비밀번호를 입력해 주세요."; errEl.hidden = false; return; }
+    btn.disabled = true;
+    fetch("api/auth/login", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      credentials: "same-origin",
+      cache: "no-store",
+      body: JSON.stringify({ passcode: val })
+    }).then(function (res) {
+      return res.json().catch(function () { return null; }).then(function (data) { return { res: res, data: data }; });
+    }).then(function (r) {
+      btn.disabled = false;
+      var data = r.data || {};
+      if (r.res.ok && data.ok === true && data.token) {
+        setToken(data.token);
+        input.value = "";
+        state.auth.authenticated = true;
+        state.auth.passcodeConfigured = true;
+        enterApp();
+        return;
+      }
+      if (data.code === "passcode_not_configured") { state.auth.passcodeConfigured = false; setAuthMode("setup"); return; }
+      errEl.textContent = data.message || data.error || "가족 비밀번호가 맞지 않아요. 다시 확인해 주세요.";
+      errEl.hidden = false;
+      try { input.select(); } catch (e) {}
+    }).catch(function () {
+      btn.disabled = false;
+      errEl.textContent = "서버에 연결하지 못했어요. 인터넷 연결을 확인해 주세요.";
+      errEl.hidden = false;
+    });
+  }
+
+  function logoutApp() {
+    fetch("api/auth/logout", { method: "POST", headers: withAuth({}), credentials: "same-origin", cache: "no-store" }).catch(function () {});
+    setToken("");
+    state.auth.authenticated = false;
+    closeCompose();
+    setSyncPill("", "");
+    setAuthMode("lock");
+    $("passcodeInput").value = "";
+    $("lockError").hidden = true; $("lockError").textContent = "";
+  }
+
+  function pushRecordToCloud(rec) {
+    if (state.auth.mode !== "app" || !state.auth.authenticated || !state.auth.dbConfigured) {
+      renderMigrateBanner();
+      return;
+    }
+    setSyncPill("syncing", "☁️ 클라우드에 저장 중…");
+    apiFetch("api/records", { method: "POST", body: rec }).then(function () {
+      markSynced(rec.id);
+      state.cloud.dbMode = "cloud";
+      setSyncPill("ok", "☁️ 클라우드 동기화됨");
+      renderMigrateBanner(); renderStorageInfo();
+    }).catch(function (err) {
+      if (err && err.code === "unauthorized") return;
+      if (err && err.code === "db_not_configured") {
+        state.auth.dbConfigured = false; state.cloud.dbMode = "local";
+        setSyncPill("", "📱 이 기기에만 저장");
+        return;
+      }
+      setSyncPill("offline", "⚠️ 오프라인 · 이 기기에 저장됨");
+      showToast("클라우드에 저장하지 못했어요 — 이 기기에는 저장됐어요. 인터넷 연결 후 위 배너로 올려 주세요");
+      renderMigrateBanner(); renderStorageInfo();
+    });
+  }
+
+  function migrateToCloud() {
+    if (state.cloud.migrating) return;
+    var pending = localOnlyRecords();
+    var eddPending = pendingBaseEdd();
+    if (!pending.length && !eddPending) { renderMigrateBanner(); return; }
+    state.cloud.migrating = true;
+    setSyncPill("syncing", "☁️ 클라우드에 올리는 중…");
+    var chain = Promise.resolve();
+    if (pending.length) {
+      chain = chain.then(function () {
+        return apiFetch("api/records/bulk", { method: "POST", body: { records: pending } }).then(function () {
+          for (var i = 0; i < pending.length; i++) markSynced(pending[i].id);
+        });
+      });
+    }
+    if (eddPending) {
+      chain = chain.then(function () {
+        return apiFetch("api/settings", { method: "PUT", body: { base_edd: eddPending } }).then(function () {
+          state.cloud.serverEdd = eddPending;
+        });
+      });
+    }
+    chain.then(function () {
+      state.cloud.migrating = false;
+      var n = pending.length;
+      return syncFromCloud({ silent: true }).then(function (ok) {
+        if (ok) showToast(n ? (n + "개 기록을 클라우드(DB)에 올렸어요 ☁️") : "기준 출산예정일을 클라우드에 저장했어요 ☁️");
+      });
+    }).catch(function (err) {
+      state.cloud.migrating = false;
+      if (err && err.code === "unauthorized") return;
+      setSyncPill("offline", "⚠️ 오프라인 · 이 기기에 저장 중");
+      showToast((err && err.message) ? err.message : "클라우드에 올리지 못했어요. 잠시 후 다시 시도해 주세요.");
+      renderMigrateBanner();
+    });
   }
 
   /* ---------- 머리말 / 카테고리 ---------- */
@@ -1083,6 +1532,8 @@ textarea:focus, input[type="datetime-local"]:focus, input[type="date"]:focus { o
         state.service.reachable = true;
         state.service.configured = !!data.configured;
         state.service.model = data.model || "";
+        state.service.dbConfigured = !!data.db_configured;
+        state.service.passcodeConfigured = data.passcode_configured !== false;
         renderServiceBanner();
         return data;
       });
@@ -1123,7 +1574,7 @@ textarea:focus, input[type="datetime-local"]:focus, input[type="date"]:focus { o
     var ctrl = null, timer = null;
     var opts = {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: withAuth({ "Content-Type": "application/json" }),
       body: JSON.stringify({ category: category, image: compressed.dataUrl })
     };
     try { ctrl = new AbortController(); opts.signal = ctrl.signal; } catch (e) { ctrl = null; }
@@ -1156,6 +1607,7 @@ textarea:focus, input[type="datetime-local"]:focus, input[type="date"]:focus { o
       renderServiceBanner();
       throw makeErr("network", "분석 서버에 연결하지 못했어요. 인터넷 연결을 확인하거나 잠시 후 다시 시도해 주세요.");
     }).catch(function (err) {
+      if (err && err.code === "unauthorized") handleUnauthorized();
       if (err && err.code === "key_not_configured") {
         state.service.checked = true;
         state.service.reachable = true;
@@ -1901,6 +2353,7 @@ textarea:focus, input[type="datetime-local"]:focus, input[type="date"]:focus { o
     renderSummary();
     renderTimeline();
     renderStorageInfo();
+    pushRecordToCloud(rec);
     if (rec.date !== state.today) {
       showToast("저장했어요 · 오늘 타임라인에는 보이지 않는 날짜예요");
     } else if (c.mode === "photo" && !aiOk) {
@@ -1923,13 +2376,33 @@ textarea:focus, input[type="datetime-local"]:focus, input[type="date"]:focus { o
     state.expanded.delete(id);
     state.confirmDeleteId = null;
     try { localStorage.removeItem(LS_PREFIX + id); } catch (e) {}
+    unmarkSynced(id);
     renderSummary();
     renderTimeline();
     renderStorageInfo();
     showToast("기록을 지웠어요");
+    if (state.auth.mode !== "app" || !state.auth.authenticated || !state.auth.dbConfigured || state.cloud.dbMode === "local") return;
+    setSyncPill("syncing", "☁️ 클라우드에서 지우는 중…");
+    apiFetch("api/records?id=" + encodeURIComponent(id), { method: "DELETE" }).then(function () {
+      setSyncPill("ok", "☁️ 클라우드 동기화됨");
+      renderMigrateBanner();
+    }).catch(function (err) {
+      if (err && err.code === "unauthorized") return;
+      if (err && err.code === "db_not_configured") { state.cloud.dbMode = "local"; return; }
+      // 클라우드에서 지우지 못했으면 기록을 되살려 다시 시도할 수 있게 둔다(다음 동기화 때 서버 기록도 다시 보임).
+      state.records.set(id, rec);
+      persistRecord(rec);
+      markSynced(id);
+      renderAllLists();
+      renderStorageInfo();
+      setSyncPill("offline", "⚠️ 오프라인 · 클라우드에서 지우지 못했어요");
+      showToast("클라우드에서 지우지 못했어요 — 잠시 후 다시 시도해 주세요");
+    });
   }
 
   function clearAllRecords() {
+    var ids = [];
+    state.records.forEach(function (rec, id) { ids.push(id); });
     var keys = [];
     try {
       for (var i = 0; i < localStorage.length; i++) {
@@ -1937,6 +2410,7 @@ textarea:focus, input[type="datetime-local"]:focus, input[type="date"]:focus { o
         if (k && k.indexOf(LS_PREFIX) === 0) keys.push(k);
       }
       for (var j = 0; j < keys.length; j++) localStorage.removeItem(keys[j]);
+      localStorage.removeItem(LS_SYNCED_KEY);
     } catch (e) {}
     state.records.clear();
     state.expanded.clear();
@@ -1945,7 +2419,34 @@ textarea:focus, input[type="datetime-local"]:focus, input[type="date"]:focus { o
     $("clearConfirm").hidden = true;
     renderAllLists();
     renderStorageInfo();
-    showToast("이 기기의 기록을 모두 지웠어요");
+    renderMigrateBanner();
+    if (state.auth.mode !== "app" || !state.auth.authenticated || !state.auth.dbConfigured || state.cloud.dbMode === "local" || !ids.length) {
+      showToast("이 기기의 기록을 모두 지웠어요");
+      return;
+    }
+    setSyncPill("syncing", "☁️ 클라우드에서 지우는 중…");
+    var results = [];
+    var chain = Promise.resolve();
+    ids.forEach(function (id) {
+      chain = chain.then(function () {
+        return apiFetch("api/records?id=" + encodeURIComponent(id), { method: "DELETE" }).then(function () { results.push(true); }).catch(function (err) {
+          results.push(err && err.code === "unauthorized" ? true : false);
+        });
+      });
+    });
+    chain.then(function () {
+      var failed = 0;
+      for (var i = 0; i < results.length; i++) if (!results[i]) failed++;
+      if (failed) {
+        setSyncPill("offline", "⚠️ 일부만 지웠어요");
+        syncFromCloud({ silent: true });
+        showToast("클라우드 기록 일부를 지우지 못했어요 — 다시 시도해 주세요");
+      } else {
+        state.cloud.lastSyncAt = Date.now();
+        setSyncPill("ok", "☁️ 클라우드 동기화됨");
+        showToast("모든 기기의 기록을 지웠어요");
+      }
+    });
   }
 
   /* ---------- 로컬 저장소 ---------- */
@@ -2007,7 +2508,8 @@ textarea:focus, input[type="datetime-local"]:focus, input[type="date"]:focus { o
       return;
     }
     var todayN = todayRecords().length;
-    el.textContent = "이 기기에 저장된 기록 " + list.length + "개(오늘 " + todayN + "개) · 약 " + fmtBytes(storageBytes());
+    var modeText = state.cloud.dbMode === "cloud" ? " · ☁️ 클라우드와 동기화됨" : (state.cloud.dbMode === "offline" ? " · ⚠️ 오프라인" : "");
+    el.textContent = "이 기기에 저장된 기록 " + list.length + "개(오늘 " + todayN + "개) · 약 " + fmtBytes(storageBytes()) + modeText;
   }
 
   /* ---------- 화면 그리기 ---------- */
@@ -2289,6 +2791,20 @@ textarea:focus, input[type="datetime-local"]:focus, input[type="date"]:focus { o
       if (t && t.id === "recheckHealth") checkHealth();
     });
 
+    $("migrateBanner").addEventListener("click", function (e) {
+      var t = e.target;
+      if (t && t.id === "migrateBtn") migrateToCloud();
+    });
+
+    $("lockForm").addEventListener("submit", submitLock);
+    $("recheckAuth").addEventListener("click", refreshAuthState);
+    $("retryConnect").addEventListener("click", refreshAuthState);
+    $("openEnvBtn").addEventListener("click", function () {
+      try { window.open(ENV_PAGE_URL, "_blank", "noopener"); } catch (e) { window.location.href = ENV_PAGE_URL; }
+    });
+    $("lockBtn").addEventListener("click", logoutApp);
+    $("lockBtnFoot").addEventListener("click", logoutApp);
+
     $("catChips").addEventListener("click", function (e) {
       var chip = e.target.closest(".cat-chip");
       if (!chip) return;
@@ -2444,6 +2960,10 @@ textarea:focus, input[type="datetime-local"]:focus, input[type="date"]:focus { o
         refreshDate();
         renderAllLists();
         renderStorageInfo();
+        if (state.auth.mode === "app" && state.auth.dbConfigured && state.cloud.dbMode === "cloud") {
+          var nowMs = Date.now();
+          if (!state.cloud.lastSyncAt || nowMs - state.cloud.lastSyncAt > REFRESH_THROTTLE_MS) syncFromCloud({ silent: true });
+        }
       }
     });
   }
@@ -2464,7 +2984,10 @@ textarea:focus, input[type="datetime-local"]:focus, input[type="date"]:focus { o
     updateFieldBadges();
     updateExamGaUI();
     bindEvents();
+    $("envUrlText").textContent = ENV_PAGE_HOST;
+    setAuthMode("loading");
     checkHealth();
+    refreshAuthState();
   }
 
   if (document.readyState === "loading") {
