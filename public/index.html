@@ -1229,7 +1229,7 @@ body.bv-locked .app > *:not(#authScreen) { display: none !important; }
       : "이 기기의 기준 출산예정일을 DB에 저장하기";
     el.className = "banner banner-warn";
     el.innerHTML = "<strong>☁️ 다른 기기와 함께 보려면 한 번만 올려 주세요</strong><p>" + esc(parts.join(" · ")) +
-      "이(가) 아직 클라우드(Neon DB)에 없어요. 이 기기에만 남아 있어요.</p>" +
+      " — 아직 클라우드(Neon DB)에 없어요. 이 기기에만 남아 있어요.</p>" +
       '<button type="button" class="mini-btn" id="migrateBtn">' + esc(label) + "</button>";
     el.hidden = false;
   }
