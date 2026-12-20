@@ -11,7 +11,14 @@
                       (키 값은 절대 반환하지 않는다)
   POST /api/analyze → {"category", "image": "data:image/jpeg;base64,..."}
                       → 정규화된 판독 JSON (summary, bars, check_points, suggested_memo, flags,
-                        confidence, 초음파 수치 ga_weeks·ga_days·bpd_mm·ac_mm·fl_mm·efw_g·fetal_hr_bpm)
+                        confidence, 초음파 수치 exam_date·ultrasound_edd·ga_weeks·ga_days·bpd_mm·ac_mm·fl_mm·efw_g·fetal_hr_bpm)
+
+  exam_date       = 초음파 사진에 찍힌 촬영 날짜 (YYYY-MM-DD, 안 보이면 null)
+  ga_weeks/ga_days = 초음파 사진에 적힌 예상 주수 (GA)
+  ultrasound_edd  = 초음파 사진에 적힌 예상 출산일 (YYYY-MM-DD, 안 보이면 null)
+
+  촬영일 기준 실제 주수는 사용자의 기준 출산예정일(base EDD)로 프론트엔드에서 계산하므로
+  서버는 기준 EDD를 받지 않는다. 같은 계산을 compute_ga_from_exam()으로 확인·CLI에서 쓸 수 있다.
 """
 
 from __future__ import annotations
@@ -22,6 +29,7 @@ import json
 import math
 import os
 import re
+from datetime import date as _date
 from typing import Any, Callable, Optional
 
 import requests
@@ -74,6 +82,10 @@ US_RANGES = {
     "fetal_hr_bpm": (40, 250),
 }
 US_FIELDS = ("ga_weeks", "ga_days", "bpd_mm", "ac_mm", "fl_mm", "efw_g", "fetal_hr_bpm")
+# 날짜 문자열(YYYY-MM-DD) 초음파 필드 — exam_date(촬영 날짜), ultrasound_edd(사진에 찍힌 예상 출산일)
+US_DATE_FIELDS = ("exam_date", "ultrasound_edd")
+US_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+US_DATE_YEAR_RANGE = (2000, 2100)  # 환자 생년월일(예: 1998-12-24)이 촬영일로 새는 것을 막는 현실적 범위
 
 BAR_COLORS = ["#E2A462", "#C9B8A3", "#9C5A2B", "#7F8F6A", "#D8C7B4", "#A9342A"]
 HEX_RE = re.compile(r"^#[0-9A-Fa-f]{6}$")
@@ -150,7 +162,7 @@ _COMMON_RULES = """너는 '밤톨이의 하루' 앱에서 부모가 올린 사�
   "suggested_memo": "string",
   "flags": [{"level": "info", "label": "string", "detail": "string"}],
   "confidence": "high|medium|low",
-  "ga_weeks": null, "ga_days": null, "bpd_mm": null, "ac_mm": null, "fl_mm": null, "efw_g": null, "fetal_hr_bpm": null,
+  "exam_date": null, "ga_weeks": null, "ga_days": null, "ultrasound_edd": null, "bpd_mm": null, "ac_mm": null, "fl_mm": null, "efw_g": null, "fetal_hr_bpm": null,
   "extracted_text": ""
 }
 """
@@ -159,20 +171,24 @@ _ULTRASOUND_RULES = """
 [초음파/검진 사진 판독 규칙]
 - 이 사진은 산부인과 초음파 화면을 찍은 사진일 수 있다. 화면의 위쪽·아래쪽·모서리에 작게 찍힌 글자와 숫자를 먼저 꼼꼼히 읽는다.
 - 찾을 항목:
-  · GA (임신 주수): "GA 36w5d", "GA=36W+5D", "36W 5D"(W D), "36주 5일", "GA 36w 5d" 같은 표기 → ga_weeks(정수, 주), ga_days(정수, 일, 0~6). 주만 보이면 ga_days는 null.
+  · 촬영 날짜 (exam_date): 사진 맨 위(헤더)에 찍힌 검사 날짜·시각(예: "2026-12-18 10:55:56AM")에서 날짜만 골라 "YYYY-MM-DD"로 적는다. 환자 생년월일(예: "1998-12-24 / F")이나 예상 출산일과 헷갈리지 않는다. 촬영 날짜가 안 보이면 null.
+  · GA (예상 주수, 임신 주수): "GA 36w5d", "GA=36W+5D", "36W 5D"(W D), "36주 5일", "GA 36w 1d" 같은 표기 → ga_weeks(정수, 주), ga_days(정수, 일, 0~6). 주만 보이면 ga_days는 null.
+  · 예상 출산일 (ultrasound_edd): 사진에서 GA와 함께 찍힌 예상 출산일(EDD, 예: "GA 36w1d 2027-01-14"의 2027-01-14) → "YYYY-MM-DD". GA나 다른 날짜로 계산해서 지어내지 않는다. 안 보이면 null.
   · BPD (양두정경): "BPD 91.2mm", "BPD 9.12cm" → mm 단위 숫자(소수 첫째 자리까지). cm로 적혀 있으면 10을 곱해 mm로 바꾼다.
   · AC (복부 둘레): "AC 301mm", "AC 30.1cm" → mm 단위 숫자.
   · FL (대퇴골 길이): "FL 68mm", "FL 6.8cm" → mm 단위 숫자.
   · EFW (추정 태아 몸무게): "EFW 2850g", "EFW 2.85kg", "EFW 2850 g" → g 정수. kg면 1000을 곱해 정수로 반올림한다.
   · Fetal HR (태아 심박수): "Fetal HR 159 bpm", "Fetal HR 159bpm", "FHR 159 bpm", "심박수 159 bpm" → fetal_hr_bpm(정수, bpm, 40~250). 화면 아랫단 도플러 섹션 등에 작게 표시될 수 있다. 보이지 않거나 흐리면 반드시 null로 두고 추정하지 않는다.
   · 그 밖의 수치(HC, OFD, HL, AFI 등)는 수치 필드에 넣지 말고 extracted_text에만 원문 그대로 옮겨 적는다.
-- 글자가 보이지 않거나 흐려서 읽을 수 없으면 해당 필드는 반드시 null로 둔다. 절대 지어내지 않는다. 읽은 값이 하나도 없으면 ga_weeks·ga_days·bpd_mm·ac_mm·fl_mm·efw_g·fetal_hr_bpm을 모두 null로 하고 summary에 "사진에서 초음파 수치를 읽지 못했어요"라고 적는다.
+- 같은 사진에 GA와 예상 출산일이 여러 개 찍혀 있으면(측정 항목별 GA: BPD 옆 "GA 38w5d±22d 2026-12-27", AC 옆 "GA 34w4d±21d 2027-01-25", EFW 옆 "GA 36w1d 2027-01-14" 등), 특정 측정치에 딸린 ±오차가 붙지 않은 최종(종합) GA와 그 옆의 날짜를 ga_weeks·ga_days·ultrasound_edd로 고른다. 보통 EFW(추정 체중) 아래 함께 표시된 GA/날짜다. 측정 항목별 GA·날짜는 각각의 ±와 함께 extracted_text에 원문 그대로 남긴다.
+- 헤더에 촬영 일시가 두 군데(위·아래 화면) 찍혀 있을 수 있다. exam_date는 위쪽 헤더의 첫 날짜 기준으로 적고, 같은 날짜인지 확인한다.
+- 글자가 보이지 않거나 흐려서 읽을 수 없으면 해당 필드는 반드시 null로 둔다. 절대 지어내지 않는다. 읽은 값이 하나도 없으면 exam_date·ga_weeks·ga_days·ultrasound_edd·bpd_mm·ac_mm·fl_mm·efw_g·fetal_hr_bpm을 모두 null로 하고 summary에 "사진에서 초음파 수치를 읽지 못했어요"라고 적는다.
 - 수치에 대한 의학적 해석(정상/작음/큼/위험 등)은 하지 않는다. 심박수(fetal_hr_bpm)도 정상·빠름·느림처럼 해석하지 않는다. 읽은 값과 "담당 산부인과 선생님 안내를 기준으로 확인해 주세요"만 적는다.
 - bars는 반드시 빈 배열 []로 둔다. flags는 "여러 수치를 읽지 못했어요"(notice)처럼 판독 품질에 대한 알림만 쓰고, 의학적 경고(alert)는 쓰지 않는다.
 - summary: 사진에서 읽은 값을 그대로 나열하고(예: "GA 36주 5일, EFW 2850g, BPD 91.2mm, Fetal HR 159bpm을 읽었어요."), 못 읽은 항목이 있으면 함께 적는다. 2문장 이내.
 - check_points: "화면 글자가 작으면 직접 입력해 주세요", "수치는 담당 산부인과 선생님 안내를 기준으로 해 주세요", "초음파 사진은 참고용이며 진단이 아니에요" 같은 확인 항목 2~4개.
 - suggested_memo: 읽은 값을 한 줄로 압축한 메모 초안. 예: "초음파: 36주 5일 · EFW 2850g · BPD 91.2mm · FHR 159bpm". 아무것도 못 읽으면 "초음파 사진 판독 불가 — 수치 직접 입력 필요".
-- confidence: GA·EFW·BPD·AC·FL·Fetal HR 중 2개 이상의 핵심 수치를 또렷하게 읽었으면 high, 1개만 읽었으면 medium, 아무것도 못 읽었으면 low.
+- confidence: GA·EFW·BPD·AC·FL·Fetal HR·촬영 날짜 중 2개 이상의 핵심 수치를 또렷하게 읽었으면 high, 1개만 읽었으면 medium, 아무것도 못 읽었으면 low.
 - extracted_text: 화면에서 읽은 글자·숫자를 원문 그대로(최대 200자). 없으면 "".
 """
 
@@ -187,7 +203,7 @@ _FEED_RULES = """
 - check_points: "수유량(ml)은 아래 입력칸에 직접 적어 주세요", "분유 농도·온도는 사진으로 알 수 없어요", "먹는 양·횟수가 갑자기 달라지면 소아과에 상담해 주세요" 중 2~4개.
 - suggested_memo: ml 없이 짧게. 예: "분유 먹는 중 — 젖병에 분유 보임". ml 숫자는 절대 넣지 않는다.
 - confidence: 젖병과 분유가 또렷하면 high, 일부만 보이면 medium, 판단이 어려우면 low.
-- 초음파 수치(ga_weeks, ga_days, bpd_mm, ac_mm, fl_mm, efw_g, fetal_hr_bpm)는 모두 null, extracted_text는 "".
+- 초음파 수치(exam_date, ga_weeks, ga_days, ultrasound_edd, bpd_mm, ac_mm, fl_mm, efw_g, fetal_hr_bpm)는 모두 null, extracted_text는 "".
 """
 
 _DIAPER_RULES = """
@@ -200,7 +216,7 @@ _DIAPER_RULES = """
 - check_points: 조명·그림자 한계, "이상이 걱정되면 기저귀·사진을 들고 소아과에 상담해 주세요", "대변 색은 진단이 아니라 참고 확인이에요" 중 2~4개.
 - suggested_memo: 예) "황금변 · 기저귀 정상 범위로 보임(참고)" 또는 이상 의심 시 "붉은기 보임 — 소아과 상담 필요". 진단 단어 금지.
 - confidence: 대변이 화면 가운데에 또렷하면 high, 일부만 보이거나 조명이 어두우면 medium, 대변으로 보이는 부분을 못 찾으면 low(이때 summary에 "대변으로 보이는 부분을 찾지 못했어요"라고 적는다).
-- 초음파 수치(ga_weeks, ga_days, bpd_mm, ac_mm, fl_mm, efw_g, fetal_hr_bpm)는 모두 null, extracted_text는 "".
+- 초음파 수치(exam_date, ga_weeks, ga_days, ultrasound_edd, bpd_mm, ac_mm, fl_mm, efw_g, fetal_hr_bpm)는 모두 null, extracted_text는 "".
 """
 
 _SKIN_RULES = """
@@ -212,7 +228,7 @@ _SKIN_RULES = """
 - check_points: "조명·그림자·피부가 겹친 부분 때문에 실제와 다르게 보일 수 있어요", "붉은기가 번지거나 물집·고름·열이 나면 소아과에 상담해 주세요", "사진은 참고용이며 진단이 아니에요" 중 2~4개.
 - suggested_memo: 예) "볼·이마 붉은기 조금 보임(참고)".
 - confidence: 피부가 화면에 크고 또렷하면 high, 일부만 보이거나 조명 영향이면 medium, 피부가 거의 안 보이면 low.
-- 초음파 수치(ga_weeks, ga_days, bpd_mm, ac_mm, fl_mm, efw_g, fetal_hr_bpm)는 모두 null, extracted_text는 "".
+- 초음파 수치(exam_date, ga_weeks, ga_days, ultrasound_edd, bpd_mm, ac_mm, fl_mm, efw_g, fetal_hr_bpm)는 모두 null, extracted_text는 "".
 """
 
 _SLEEP_RULES = """
@@ -226,7 +242,7 @@ _SLEEP_RULES = """
 - summary: 밝기와 보이는 물건을 1~2문장으로. 자세 판단은 하지 않는다.
 - suggested_memo: 예) "밤 수면 환경 어두움 · 침대 정리됨(참고)".
 - confidence: 침대와 주변은 보이지만 자세 판단은 불가하므로 medium 이하로 둔다. 사진이 너무 어두우면 low.
-- 초음파 수치(ga_weeks, ga_days, bpd_mm, ac_mm, fl_mm, efw_g, fetal_hr_bpm)는 모두 null, extracted_text는 "".
+- 초음파 수치(exam_date, ga_weeks, ga_days, ultrasound_edd, bpd_mm, ac_mm, fl_mm, efw_g, fetal_hr_bpm)는 모두 null, extracted_text는 "".
 """
 
 _CATEGORY_RULES = {
@@ -238,7 +254,7 @@ _CATEGORY_RULES = {
 }
 
 _CATEGORY_USER_TEXT = {
-    "ultrasound": "이 초음파/검진 사진에서 화면 글자(GA, BPD, AC, FL, EFW, Fetal HR 등)를 읽어 지정한 JSON으로만 답해 주세요.",
+    "ultrasound": "이 초음파/검진 사진에서 화면 글자(촬영 날짜, GA, 예상 출산일, BPD, AC, FL, EFW, Fetal HR 등)를 읽어 지정한 JSON으로만 답해 주세요.",
     "feed": "이 분유/수유 사진을 참고로 확인해 지정한 JSON으로만 답해 주세요. 수유량(ml)은 추정하지 마세요.",
     "diaper": "이 기저귀/대변 사진을 참고로 확인해 지정한 JSON으로만 답해 주세요. 진단하지 마세요.",
     "skin": "이 피부/태열 사진을 참고로 확인해 지정한 JSON으로만 답해 주세요. 진단하지 마세요.",
@@ -309,8 +325,10 @@ def build_response_schema(category: str) -> dict:
         "extracted_text": {"type": "STRING"},
     }
     if category == "ultrasound":
+        props["exam_date"] = {"type": "STRING", "nullable": True}
         props["ga_weeks"] = {"type": "INTEGER", "nullable": True}
         props["ga_days"] = {"type": "INTEGER", "nullable": True}
+        props["ultrasound_edd"] = {"type": "STRING", "nullable": True}
         props["bpd_mm"] = {"type": "NUMBER", "nullable": True}
         props["ac_mm"] = {"type": "NUMBER", "nullable": True}
         props["fl_mm"] = {"type": "NUMBER", "nullable": True}
@@ -401,6 +419,44 @@ def _to_float_in_range(value: Any, lo: float, hi: float, ndigits: int = 1) -> Op
     if n < lo or n > hi:
         return None
     return round(n, ndigits)
+
+
+def _to_iso_date(value: Any) -> Optional[str]:
+    """'YYYY-MM-DD' 형식의 실제 달력 날짜만 통과시킨다. 형식·날짜가 틀리면 None.
+
+    예: "2026-12-18" → "2026-12-18", "2026-02-30"/"18/12/2026"/"2026-12-18 10:55"/1998-12-24 → None
+    """
+    if not isinstance(value, str):
+        return None
+    s = value.strip()
+    if not US_DATE_RE.match(s):
+        return None
+    try:
+        d = _date.fromisoformat(s)
+    except ValueError:
+        return None
+    if d.year < US_DATE_YEAR_RANGE[0] or d.year > US_DATE_YEAR_RANGE[1]:
+        return None
+    return d.isoformat()
+
+
+def compute_ga_from_exam(exam_date: Any, base_edd: Any) -> Optional[dict]:
+    """촬영일(exam_date)과 사용자의 기준 출산예정일(base_edd)로 촬영일 기준 실제 주수를 계산한다.
+
+    출산예정일 = 임신 280일(40주 0일)로 보고, EDD까지 남은 일수를 280에서 뺀다.
+    예) 2026-12-18 촬영 · EDD 2027-01-10 → 23일 남음 → 280 - 23 = 257일 = 36주 5일.
+    프론트엔드(public/index.html)의 computeGaFromExam()과 같은 계산이다. 계산 불가면 None.
+    """
+    e = _to_iso_date(exam_date)
+    b = _to_iso_date(base_edd)
+    if not e or not b:
+        return None
+    diff = (_date.fromisoformat(b) - _date.fromisoformat(e)).days
+    total = 280 - diff
+    if total < 0 or total > 44 * 7 + 6:
+        return None
+    weeks, days = divmod(total, 7)
+    return {"weeks": weeks, "days": days, "total_days": total, "label": "%d주 %d일" % (weeks, days)}
 
 
 def _clean_text(value: Any, max_len: int = 300) -> str:
@@ -524,7 +580,8 @@ def normalize_gemini_result(category: str, raw: Any) -> dict:
 
     - 없는 값은 절대 지어내지 않는다(null 유지).
     - 범위를 벗어나거나 해석할 수 없는 수치는 null로 비운다.
-    - 초음파 수치 필드는 ultrasound 카테고리에서만 채워진다.
+    - 초음파 수치·날짜 필드(exam_date, ultrasound_edd 포함)는 ultrasound 카테고리에서만 채워진다.
+    - 날짜 필드는 유효한 YYYY-MM-DD만 통과시키고 아니면 null로 비운다.
     """
     if category not in CATEGORIES:
         raise ApiError(
@@ -546,9 +603,14 @@ def normalize_gemini_result(category: str, raw: Any) -> dict:
     }
     for field in US_FIELDS:
         result[field] = None
+    for field in US_DATE_FIELDS:
+        result[field] = None
 
     if category == "ultrasound":
         dropped: list[str] = []
+        for field in US_DATE_FIELDS:
+            # 형식이 틀리거나 달력에 없는 날짜는 지어낸 값으로 보고 null 처리한다.
+            result[field] = _to_iso_date(raw.get(field))
         for field in US_FIELDS:
             value = raw.get(field)
             lo, hi = US_RANGES[field]
