@@ -19,16 +19,38 @@
 
   촬영일 기준 실제 주수는 사용자의 기준 출산예정일(base EDD)로 프론트엔드에서 계산하므로
   서버는 기준 EDD를 받지 않는다. 같은 계산을 compute_ga_from_exam()으로 확인·CLI에서 쓸 수 있다.
+
+가족 비밀번호 잠금(APP_PASSCODE) + 클라우드 동기화(Neon Postgres) 엔드포인트
+  GET    /api/health            → ok·configured·provider·model + db_configured·db_connected·auth_required·passcode_configured
+  POST   /api/auth/login        {"passcode": "..."} → {ok:true, token} + HttpOnly 쿠키(bv_session)
+  POST   /api/auth/logout       → 쿠키 삭제
+  GET    /api/auth/me           → {authenticated, db_configured, auth_required, passcode_configured}
+  GET    /api/records           → {records:[...], settings:{base_edd:"..."}}        (잠금 필요)
+  POST   /api/records           기록 1개 upsert                                       (잠금 필요)
+  POST   /api/records/bulk      {"records":[...]} 기록 여러 개 upsert                  (잠금 필요)
+  DELETE /api/records?id=<id>   기록 1개 삭제                                         (잠금 필요)
+  PUT    /api/settings          {"base_edd":"YYYY-MM-DD"} 저장 → {settings}            (잠금 필요)
+
+- APP_PASSCODE 환경변수가 비어 있으면 /api/records·/api/settings·/api/analyze·/api/auth/login 은
+  모두 503 passcode_not_configured 를 돌려준다(아무 기록도 인증 없이 노출하지 않는다).
+- 연결 문자열은 POSTGRES_URL·DATABASE_URL·POSTGRES_URL_NON_POOLING 환경변수에서만 읽고 응답·로그에 남기지 않는다.
 """
 
 from __future__ import annotations
 
 import base64
 import binascii
+import contextlib
+import hashlib
+import hmac
 import json
 import math
 import os
 import re
+import sys
+import threading
+import time
+import urllib.parse
 from datetime import date as _date
 from typing import Any, Callable, Optional
 
@@ -920,6 +942,336 @@ def analyze_payload(
 
 
 # ---------------------------------------------------------------------------
+# 인증 — 가족 비밀번호 1개(APP_PASSCODE) + HMAC 서명 세션 토큰
+# ---------------------------------------------------------------------------
+
+APP_PASSCODE_ENV = "APP_PASSCODE"
+SESSION_COOKIE_NAME = "bv_session"
+SESSION_TTL_SECONDS = 30 * 24 * 3600  # 30일
+AUTH_REQUIRED = True  # 이 앱은 항상 가족 비밀번호 잠금을 요구한다(미설정이면 데이터 API는 503).
+PASSCODE_NOT_CONFIGURED_MSG = "Vercel 환경변수에 APP_PASSCODE를 먼저 설정해 주세요."
+SESSION_KEY_PURPOSE = b"bvweb-session-v1"
+
+
+def read_passcode() -> str:
+    """환경변수 APP_PASSCODE에서만 가족 비밀번호를 읽는다(코드·파일·응답에 남기지 않는다)."""
+    return (os.environ.get(APP_PASSCODE_ENV) or "").strip()
+
+
+def passcode_configured() -> bool:
+    return bool(read_passcode())
+
+
+def check_passcode(candidate: Any) -> bool:
+    """입력한 가족 비밀번호를 상수시간 비교(hmac.compare_digest)로 확인한다."""
+    expected = read_passcode()
+    if not expected or not isinstance(candidate, str):
+        return False
+    return hmac.compare_digest(candidate.strip().encode("utf-8"), expected.encode("utf-8"))
+
+
+def _b64url_encode(raw: bytes) -> str:
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+
+
+def _b64url_decode(text: str) -> bytes:
+    pad = "=" * (-len(text) % 4)
+    return base64.urlsafe_b64decode(text + pad)
+
+
+def _session_key(passcode: str) -> bytes:
+    """APP_PASSCODE에서 세션 서명 키를 파생한다 — 비밀번호를 바꾸면 기존 토큰은 모두 무효가 된다."""
+    return hmac.new(passcode.encode("utf-8"), SESSION_KEY_PURPOSE, hashlib.sha256).digest()
+
+
+def create_session_token(
+    passcode: Optional[str] = None,
+    now: Optional[int] = None,
+    ttl: int = SESSION_TTL_SECONDS,
+) -> str:
+    """HMAC-SHA256으로 서명한 만료 시각 포함 세션 토큰(stateless)."""
+    p = read_passcode() if passcode is None else passcode
+    if not p:
+        raise ApiError(503, "passcode_not_configured", PASSCODE_NOT_CONFIGURED_MSG)
+    issued = int(time.time() if now is None else now)
+    payload = json.dumps({"v": 1, "iat": issued, "exp": issued + int(ttl)}, separators=(",", ":"), sort_keys=True)
+    body = _b64url_encode(payload.encode("utf-8"))
+    sig = _b64url_encode(hmac.new(_session_key(p), body.encode("ascii"), hashlib.sha256).digest())
+    return body + "." + sig
+
+
+def verify_session_token(token: Any, passcode: Optional[str] = None, now: Optional[int] = None) -> Optional[dict]:
+    """토큰 서명과 만료 시각을 확인한다. 통과하면 payload dict, 아니면 None."""
+    p = read_passcode() if passcode is None else passcode
+    if not p or not isinstance(token, str):
+        return None
+    token = token.strip()
+    if not token or len(token) > 2048 or "." not in token:
+        return None
+    body, _, sig = token.partition(".")
+    expected = _b64url_encode(hmac.new(_session_key(p), body.encode("ascii", "ignore"), hashlib.sha256).digest())
+    if not hmac.compare_digest(sig, expected):
+        return None
+    try:
+        data = json.loads(_b64url_decode(body).decode("utf-8"))
+    except Exception:
+        return None
+    if not isinstance(data, dict):
+        return None
+    exp = data.get("exp")
+    if isinstance(exp, bool) or not isinstance(exp, int):
+        return None
+    if exp <= int(time.time() if now is None else now):
+        return None
+    return data
+
+
+# ---------------------------------------------------------------------------
+# 데이터베이스 — Neon Postgres (Vercel Storage 연동, 환경변수에서만 연결 문자열을 읽는다)
+# ---------------------------------------------------------------------------
+
+DB_URL_ENV_KEYS = ("POSTGRES_URL", "DATABASE_URL", "POSTGRES_URL_NON_POOLING", "DATABASE_URL_UNPOOLED")
+DB_CONNECT_TIMEOUT = 8
+SCHEMA_STATEMENTS = (
+    "CREATE TABLE IF NOT EXISTS bv_settings ("
+    "key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW())",
+    "CREATE TABLE IF NOT EXISTS bv_records ("
+    "id TEXT PRIMARY KEY, category TEXT NOT NULL, created_at TEXT NOT NULL, "
+    "payload JSONB NOT NULL, updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW())",
+)
+RECORD_ID_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
+MAX_RECORD_JSON_BYTES = 400_000
+MAX_BULK_RECORDS = 500
+SETTING_KEYS = ("base_edd",)
+UPSERT_RECORD_SQL = (
+    "INSERT INTO bv_records (id, category, created_at, payload, updated_at) "
+    "VALUES (%s, %s, %s, %s::jsonb, NOW()) "
+    "ON CONFLICT (id) DO UPDATE SET category = EXCLUDED.category, created_at = EXCLUDED.created_at, "
+    "payload = EXCLUDED.payload, updated_at = NOW()"
+)
+UPSERT_SETTING_SQL = (
+    "INSERT INTO bv_settings (key, value, updated_at) VALUES (%s, %s, NOW()) "
+    "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()"
+)
+
+_SCHEMA_READY = False
+_SCHEMA_LOCK = threading.Lock()
+
+
+def _is_local_db_host(host: str) -> bool:
+    h = (host or "").lower()
+    return h in ("localhost", "127.0.0.1", "::1", "[::1]", "")
+
+
+def ensure_sslmode(url: str) -> str:
+    """로컬이 아닌 DB URL에 sslmode=require가 없으면 붙인다."""
+    if not url:
+        return ""
+    try:
+        host = urllib.parse.urlsplit(url).hostname or ""
+    except ValueError:
+        return url
+    if _is_local_db_host(host) or "sslmode=" in url.lower():
+        return url
+    return url + ("&" if "?" in url else "?") + "sslmode=require"
+
+
+def read_database_url() -> str:
+    for key in DB_URL_ENV_KEYS:
+        v = (os.environ.get(key) or "").strip()
+        if v:
+            return ensure_sslmode(v)
+    return ""
+
+
+def db_configured() -> bool:
+    return bool(read_database_url())
+
+
+def _connect_db():
+    url = read_database_url()
+    if not url:
+        raise ApiError(
+            503,
+            "db_not_configured",
+            "데이터베이스가 아직 연결되지 않았어요. Vercel Storage에서 Neon Postgres를 연결해 주세요.",
+        )
+    try:
+        import psycopg  # 테스트·DB 미연결 환경에서 import 비용을 아끼려고 지연 import
+    except Exception:
+        raise ApiError(503, "db_driver_missing", "데이터베이스 드라이버를 불러오지 못했어요.")
+    try:
+        # prepare_threshold=None: PgBouncer(풀링) 연결에서도 안전하도록 서버측 prepared statement를 끈다.
+        return psycopg.connect(url, connect_timeout=DB_CONNECT_TIMEOUT, prepare_threshold=None)
+    except Exception as exc:  # noqa: BLE001
+        print("bvweb db connect failed:", type(exc).__name__, file=sys.stderr)
+        raise ApiError(503, "db_unreachable", "데이터베이스에 연결하지 못했어요. 잠시 후 다시 시도해 주세요.")
+
+
+def ensure_schema(conn) -> None:
+    """프로세스당 한 번만 CREATE TABLE IF NOT EXISTS(멱등)를 실행한다."""
+    global _SCHEMA_READY
+    if _SCHEMA_READY:
+        return
+    with _SCHEMA_LOCK:
+        if _SCHEMA_READY:
+            return
+        with conn.cursor() as cur:
+            for stmt in SCHEMA_STATEMENTS:
+                cur.execute(stmt)
+        conn.commit()
+        _SCHEMA_READY = True
+
+
+def reset_schema_cache() -> None:
+    """테스트용 — 프로세스 스키마 캐시를 초기화한다."""
+    global _SCHEMA_READY
+    _SCHEMA_READY = False
+
+
+@contextlib.contextmanager
+def _db_conn():
+    conn = _connect_db()
+    try:
+        ensure_schema(conn)
+        yield conn
+        conn.commit()
+    except ApiError:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        raise
+    except Exception as exc:  # noqa: BLE001
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        print("bvweb db error:", type(exc).__name__, file=sys.stderr)
+        raise ApiError(503, "db_error", "데이터베이스 작업에 실패했어요. 잠시 후 다시 시도해 주세요.")
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+def db_ping() -> bool:
+    """연결 확인 + 첫 호출 시 스키마 생성. 실패해도 예외를 던지지 않는다."""
+    if not db_configured():
+        return False
+    try:
+        with _db_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT 1")
+                cur.fetchone()
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _decode_payload(value: Any) -> Optional[dict]:
+    if isinstance(value, dict):
+        return value
+    if isinstance(value, (str, bytes, bytearray)):
+        try:
+            val = json.loads(value)
+            return val if isinstance(val, dict) else None
+        except Exception:
+            return None
+    return None
+
+
+def db_get_settings() -> dict:
+    with _db_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT key, value FROM bv_settings")
+            rows = cur.fetchall() or []
+    return {str(k): str(v) for k, v in rows}
+
+
+def db_set_setting(key: str, value: str) -> None:
+    with _db_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute(UPSERT_SETTING_SQL, (key, value))
+
+
+def db_delete_setting(key: str) -> None:
+    with _db_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("DELETE FROM bv_settings WHERE key = %s", (key,))
+
+
+def db_list_records() -> list:
+    with _db_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT payload FROM bv_records ORDER BY created_at DESC, id DESC")
+            rows = cur.fetchall() or []
+    out = []
+    for row in rows:
+        if not isinstance(row, (list, tuple)) or not row:
+            continue
+        payload = _decode_payload(row[0])
+        if payload and isinstance(payload.get("id"), str):
+            out.append(payload)
+    return out
+
+
+def db_upsert_record(rec: dict) -> dict:
+    payload_json = json.dumps(rec, ensure_ascii=False)
+    created_at = rec.get("ts") or rec.get("date") or ""
+    with _db_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute(UPSERT_RECORD_SQL, (rec["id"], rec["category"], str(created_at), payload_json))
+    return rec
+
+
+def db_upsert_records(recs: list) -> int:
+    with _db_conn() as conn:
+        with conn.cursor() as cur:
+            for rec in recs:
+                payload_json = json.dumps(rec, ensure_ascii=False)
+                created_at = rec.get("ts") or rec.get("date") or ""
+                cur.execute(UPSERT_RECORD_SQL, (rec["id"], rec["category"], str(created_at), payload_json))
+    return len(recs)
+
+
+def db_delete_record(rec_id: str) -> bool:
+    with _db_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("DELETE FROM bv_records WHERE id = %s", (rec_id,))
+            return bool(getattr(cur, "rowcount", 0) and cur.rowcount > 0)
+
+
+def validate_record_payload(raw: Any) -> dict:
+    """기록 1개를 검증하고 저장용 dict로 돌려준다(전체 기록 객체를 payload에 그대로 보존)."""
+    if not isinstance(raw, dict):
+        raise ApiError(400, "invalid_record", "기록 형식이 올바르지 않아요.")
+    rec_id = raw.get("id")
+    if not isinstance(rec_id, str) or not RECORD_ID_RE.match(rec_id.strip()):
+        raise ApiError(400, "invalid_record_id", "기록 id가 올바르지 않아요.")
+    category = raw.get("category")
+    if not isinstance(category, str) or category not in CATEGORIES:
+        raise ApiError(
+            400,
+            "invalid_category",
+            "category는 feed, diaper, skin, sleep, ultrasound 중 하나여야 해요.",
+        )
+    ts = raw.get("ts")
+    if ts is not None and not isinstance(ts, str):
+        raise ApiError(400, "invalid_record", "기록 시간(ts)은 문자열이어야 해요.")
+    rec = dict(raw)
+    rec["id"] = rec_id.strip()
+    try:
+        dumped = json.dumps(rec, ensure_ascii=False)
+    except (TypeError, ValueError):
+        raise ApiError(400, "invalid_record", "기록을 JSON으로 저장할 수 없어요.")
+    if len(dumped.encode("utf-8")) > MAX_RECORD_JSON_BYTES:
+        raise ApiError(413, "record_too_large", "기록에 담긴 사진이 너무 커요(저장 한도 초과).")
+    return rec
+
+
+# ---------------------------------------------------------------------------
 # Flask 앱 (Vercel WSGI 진입점 `app`)
 # ---------------------------------------------------------------------------
 
@@ -944,7 +1296,7 @@ def _no_store(resp):
     return resp
 
 
-# Vercel 리라이트(/api/health → /api/analyze)에서도 경로가 어느 쪽으로 보이든 동작하게 GET은 모두 health.
+# Vercel 리라이트(/api/* → /api/analyze)에서도 경로가 어느 쪽으로 보이든 동작하게 GET은 모두 health.
 @app.get("/api/health")
 @app.get("/health")
 @app.get("/api/analyze")
@@ -955,20 +1307,258 @@ def api_health():
         model = resolve_model()
     except ApiError:
         model = DEFAULT_MODEL
+    out = {
+        "ok": True,
+        "configured": bool(key),
+        "provider": "google_gemini",
+        "model": model,
+        "db_configured": db_configured(),
+        "db_connected": False,
+        "auth_required": AUTH_REQUIRED,
+        "passcode_configured": passcode_configured(),
+    }
+    if out["db_configured"]:
+        out["db_connected"] = db_ping()
+    return jsonify(out)
+
+
+# ---------------------------------------------------------------------------
+# 요청 인증 도우미
+# ---------------------------------------------------------------------------
+
+
+def _request_token() -> str:
+    """Authorization: Bearer <token> · X-App-Token 헤더 · HttpOnly 쿠키 순서로 토큰을 찾는다."""
+    auth = request.headers.get("Authorization") or ""
+    if auth[:7].lower() == "bearer ":
+        return auth[7:].strip()
+    x = (request.headers.get("X-App-Token") or "").strip()
+    if x:
+        return x
+    return (request.cookies.get(SESSION_COOKIE_NAME) or "").strip()
+
+
+def _request_authenticated() -> bool:
+    if not passcode_configured():
+        return False
+    return verify_session_token(_request_token()) is not None
+
+
+def _json_message(status: int, code: str, message: str):
+    resp = jsonify({"ok": False, "error": message, "code": code})
+    resp.status_code = int(status)
+    return resp
+
+
+def _passcode_not_configured_response():
+    """APP_PASSCODE 미설정 — 아무 기록도 인증 없이 노출하지 않는다(503)."""
+    resp = jsonify(
+        {
+            "ok": False,
+            "error": "passcode_not_configured",
+            "code": "passcode_not_configured",
+            "message": PASSCODE_NOT_CONFIGURED_MSG,
+        }
+    )
+    resp.status_code = 503
+    return resp
+
+
+def _require_passcode_and_auth():
+    """잠금 순서: APP_PASSCODE 미설정 → 503, 로그인 전 → 401. 통과하면 (True, None)."""
+    if not passcode_configured():
+        return False, _passcode_not_configured_response()
+    if not _request_authenticated():
+        return False, _json_message(401, "unauthorized", "가족 비밀번호로 먼저 잠금을 풀어 주세요.")
+    return True, None
+
+
+def _db_not_configured_error():
+    return _json_message(
+        503,
+        "db_not_configured",
+        "데이터베이스가 아직 연결되지 않았어요. Vercel Storage에서 Neon Postgres를 연결해 주세요.",
+    )
+
+
+def _set_session_cookie(resp, token: str, max_age: int) -> None:
+    resp.set_cookie(
+        SESSION_COOKIE_NAME,
+        token,
+        max_age=max_age,
+        httponly=True,
+        secure=True,
+        samesite="Lax",
+        path="/",
+    )
+
+
+# ---------------------------------------------------------------------------
+# 가족 비밀번호 인증 라우트
+# ---------------------------------------------------------------------------
+
+
+@app.post("/api/auth/login")
+def api_auth_login():
+    if not passcode_configured():
+        return _passcode_not_configured_response()
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        return _json_error(ApiError(400, "invalid_json", "요청 본문이 JSON 객체가 아니에요."))
+    candidate = payload.get("passcode")
+    if not isinstance(candidate, str) or not candidate.strip():
+        return _json_error(ApiError(400, "missing_passcode", "가족 비밀번호를 입력해 주세요."))
+    if not check_passcode(candidate):
+        return _json_message(401, "invalid_passcode", "가족 비밀번호가 맞지 않아요. 다시 확인해 주세요.")
+    token = create_session_token()
+    resp = jsonify({"ok": True, "token": token, "expires_in": SESSION_TTL_SECONDS})
+    _set_session_cookie(resp, token, SESSION_TTL_SECONDS)
+    return resp
+
+
+@app.post("/api/auth/logout")
+def api_auth_logout():
+    resp = jsonify({"ok": True})
+    _set_session_cookie(resp, "", 0)
+    return resp
+
+
+@app.get("/api/auth/me")
+def api_auth_me():
+    configured = passcode_configured()
     return jsonify(
         {
             "ok": True,
-            "configured": bool(key),
-            "provider": "google_gemini",
-            "model": model,
+            "authenticated": _request_authenticated() if configured else False,
+            "db_configured": db_configured(),
+            "auth_required": AUTH_REQUIRED,
+            "passcode_configured": configured,
         }
     )
+
+
+# ---------------------------------------------------------------------------
+# 기록 · 설정 라우트 (Neon Postgres)
+# ---------------------------------------------------------------------------
+
+
+@app.get("/api/records")
+def api_records_list():
+    ok, err = _require_passcode_and_auth()
+    if not ok:
+        return err
+    if not db_configured():
+        return _db_not_configured_error()
+    records = db_list_records()
+    settings = db_get_settings()
+    return jsonify({"ok": True, "records": records, "settings": settings})
+
+
+@app.post("/api/records")
+def api_records_upsert():
+    ok, err = _require_passcode_and_auth()
+    if not ok:
+        return err
+    if not db_configured():
+        return _db_not_configured_error()
+    payload = request.get_json(silent=True)
+    if isinstance(payload, dict) and isinstance(payload.get("record"), dict) and "id" not in payload:
+        payload = payload["record"]
+    try:
+        rec = validate_record_payload(payload)
+        db_upsert_record(rec)
+    except ApiError as err:
+        return _json_error(err)
+    return jsonify({"ok": True, "record": rec})
+
+
+@app.post("/api/records/bulk")
+def api_records_bulk():
+    ok, err = _require_passcode_and_auth()
+    if not ok:
+        return err
+    if not db_configured():
+        return _db_not_configured_error()
+    payload = request.get_json(silent=True)
+    items = None
+    if isinstance(payload, dict):
+        items = payload.get("records")
+    elif isinstance(payload, list):
+        items = payload
+    if not isinstance(items, list):
+        return _json_error(ApiError(400, "invalid_request", "records 배열이 필요해요."))
+    if not items:
+        return jsonify({"ok": True, "upserted": 0, "ids": []})
+    if len(items) > MAX_BULK_RECORDS:
+        return _json_error(
+            ApiError(413, "too_many_records", "한 번에 올릴 수 있는 기록은 %d개까지예요." % MAX_BULK_RECORDS)
+        )
+    try:
+        cleaned = [validate_record_payload(r) for r in items]
+        n = db_upsert_records(cleaned)
+    except ApiError as err:
+        return _json_error(err)
+    return jsonify({"ok": True, "upserted": n, "ids": [r["id"] for r in cleaned]})
+
+
+@app.delete("/api/records")
+def api_records_delete():
+    ok, err = _require_passcode_and_auth()
+    if not ok:
+        return err
+    if not db_configured():
+        return _db_not_configured_error()
+    rec_id = (request.args.get("id") or "").strip()
+    if not rec_id:
+        payload = request.get_json(silent=True)
+        if isinstance(payload, dict) and isinstance(payload.get("id"), str):
+            rec_id = payload["id"].strip()
+    if not rec_id or not RECORD_ID_RE.match(rec_id):
+        return _json_error(ApiError(400, "missing_id", "지울 기록 id가 필요해요."))
+    try:
+        deleted = db_delete_record(rec_id)
+    except ApiError as err:
+        return _json_error(err)
+    return jsonify({"ok": True, "deleted": bool(deleted), "id": rec_id})
+
+
+@app.put("/api/settings")
+def api_settings_update():
+    ok, err = _require_passcode_and_auth()
+    if not ok:
+        return err
+    if not db_configured():
+        return _db_not_configured_error()
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        return _json_error(ApiError(400, "invalid_json", "요청 본문이 JSON 객체가 아니에요."))
+    if "base_edd" not in payload:
+        return _json_error(ApiError(400, "invalid_request", "저장할 설정(base_edd)이 없어요."))
+    raw_edd = payload.get("base_edd")
+    try:
+        if raw_edd in (None, ""):
+            db_delete_setting("base_edd")
+        else:
+            clean = _to_iso_date(raw_edd)
+            if not clean:
+                return _json_error(
+                    ApiError(400, "invalid_base_edd", "기준 출산예정일은 YYYY-MM-DD 형식이어야 해요.")
+                )
+            db_set_setting("base_edd", clean)
+        settings = db_get_settings()
+    except ApiError as err:
+        return _json_error(err)
+    return jsonify({"ok": True, "settings": settings})
 
 
 @app.post("/api/analyze")
 @app.post("/analyze")
 @app.post("/")
 def api_analyze():
+    # 가족 비밀번호가 설정·인증되지 않았으면 AI 판독을 막아 Gemini API 사용량이 새지 않게 한다.
+    ok, err = _require_passcode_and_auth()
+    if not ok:
+        return err
     payload = request.get_json(silent=True)
     if not isinstance(payload, dict):
         return _json_error(
