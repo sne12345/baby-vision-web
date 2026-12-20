@@ -93,7 +93,7 @@ def _fmt_num(v) -> str:
     return "{:,.1f}".format(f)
 
 
-def print_summary(result: dict, elapsed: float, meta: dict) -> None:
+def print_summary(result: dict, elapsed: float, meta: dict, base_edd: str | None = None) -> None:
     cat = result.get("category", "")
     eng = result.get("engine") or {}
     print("== Gemini Vision 참고 판독 결과 ==")
@@ -110,7 +110,7 @@ def print_summary(result: dict, elapsed: float, meta: dict) -> None:
     print("· 메모 초안: %s" % (result.get("suggested_memo") or ""))
     if cat == "ultrasound":
         items = [
-            ("임신 주수(GA)", _fmt_ga(result)),
+            ("촬영 날짜 (exam_date)", result.get("exam_date") or ""),
             ("BPD", (_fmt_num(result.get("bpd_mm")) + "mm") if result.get("bpd_mm") is not None else ""),
             ("AC", (_fmt_num(result.get("ac_mm")) + "mm") if result.get("ac_mm") is not None else ""),
             ("FL", (_fmt_num(result.get("fl_mm")) + "mm") if result.get("fl_mm") is not None else ""),
@@ -120,6 +120,18 @@ def print_summary(result: dict, elapsed: float, meta: dict) -> None:
         print("· 읽은 값:")
         for name, val in items:
             print("    - %s: %s" % (name, val if val else "못 읽음(null)"))
+        print("· ② 초음파 사진에 표시된 예상값:")
+        print("    - 예상 주수 (GA): %s" % (_fmt_ga(result) or "못 읽음(null)"))
+        print("    - 예상 출산일 (EDD): %s" % (result.get("ultrasound_edd") or "못 읽음(null)"))
+        print("· ① 촬영일 기준 실제 주수:")
+        if base_edd:
+            ga = analyze.compute_ga_from_exam(result.get("exam_date"), base_edd)
+            if ga:
+                print("    - %s째 촬영 (촬영일 %s · 기준 출산예정일 %s)" % (ga["label"], result.get("exam_date"), base_edd))
+            else:
+                print("    - 계산 불가 (촬영 날짜 또는 기준 출산예정일을 확인해 주세요: %s · %s)" % (result.get("exam_date") or "없음", base_edd))
+        else:
+            print("    - --base-edd YYYY-MM-DD 를 넣으면 계산해요 (예: --base-edd 2027-01-10)")
         if result.get("extracted_text"):
             print("· 화면에서 읽은 원문: %s" % result["extracted_text"])
     bars = result.get("bars") or []
@@ -148,6 +160,8 @@ def main(argv=None) -> int:
     ap.add_argument("category", nargs="?", default="ultrasound", choices=list(analyze.CATEGORIES),
                     help="판독 카테고리 (기본: ultrasound)")
     ap.add_argument("--model", default=None, help="기본 gemini-2.5-flash (환경변수 GEMINI_MODEL로도 지정)")
+    ap.add_argument("--base-edd", default=None, metavar="YYYY-MM-DD",
+                    help="기준 출산예정일(예: 2027-01-10). 넣으면 촬영일 기준 실제 주수를 계산해 출력")
     ap.add_argument("--timeout", type=int, default=30, help="요청 제한 시간(초), 기본 30")
     ap.add_argument("--raw", action="store_true", help="요약 대신 정규화된 전체 JSON을 출력")
     ap.add_argument("--save-json", default=None, metavar="PATH", help="결과 JSON을 파일로 저장")
@@ -193,7 +207,7 @@ def main(argv=None) -> int:
     if args.raw:
         print(json.dumps(result, ensure_ascii=False, indent=2))
     else:
-        print_summary(result, elapsed, meta)
+        print_summary(result, elapsed, meta, base_edd=args.base_edd)
         if args.save_json:
             print("· 결과 JSON 저장: %s" % args.save_json)
     return 0

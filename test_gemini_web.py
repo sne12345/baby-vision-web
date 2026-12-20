@@ -104,20 +104,22 @@ def gemini_ok(text):
 
 def us_raw(**over):
     raw = {
-        "summary": "GA 36주 5일, EFW 2850g, BPD 91.2mm를 읽었어요.",
+        "summary": "2026-12-18 촬영, GA 36주 5일, EFW 2850g, BPD 91.2mm를 읽었어요.",
         "bars": [],
         "check_points": ["수치는 담당 산부인과 선생님 안내를 기준으로 해 주세요."],
         "suggested_memo": "초음파: 36주 5일 · EFW 2850g · BPD 91.2mm",
         "flags": [{"level": "info", "label": "수치를 읽었어요", "detail": ""}],
         "confidence": "high",
+        "exam_date": "2026-12-18",
         "ga_weeks": 36,
         "ga_days": 5,
+        "ultrasound_edd": "2027-01-10",
         "bpd_mm": 91.2,
         "ac_mm": 301,
         "fl_mm": 68,
         "efw_g": 2850,
         "fetal_hr_bpm": 159,
-        "extracted_text": "GA 36w5d EFW 2850g BPD 91.2mm",
+        "extracted_text": "2026-12-18 10:55:56AM GA 36w5d 2027-01-10 EFW 2850g BPD 91.2mm",
     }
     raw.update(over)
     return raw
@@ -126,24 +128,28 @@ def us_raw(**over):
 def img2425_raw(**over):
     """실제 사용자 초음파 사진 IMG_2425(산본제일병원 2026-12-18)에서 확인된 필드 구조.
 
-    BPD 9.49cm → 94.9mm, AC 30.66cm → 306.6mm, EFW1 2854g, FL 없음 → null,
-    Fetal HR 159 bpm(아랫단 도플러 섹션), GA 36주 1일.
+    헤더 촬영일 2026-12-18 10:55:56AM → exam_date 2026-12-18.
+    BPD 9.49cm → 94.9mm(측정 GA 38w5d±22d 2026-12-27), AC 30.66cm → 306.6mm(측정 GA 34w4d±21d 2027-01-25),
+    EFW1 2854g(종합 GA 36w1d 2027-01-14) → ga_weeks/ga_days = 36/1, ultrasound_edd = 2027-01-14.
+    FL 없음 → null, Fetal HR 159 bpm(아랫단 도플러 섹션).
     """
     raw = {
-        "summary": "GA 36주 1일, EFW 2854g, BPD 94.9mm, AC 306.6mm, Fetal HR 159bpm을 읽었어요. FL은 사진에 없어 비워 두었어요.",
+        "summary": "촬영일 2026-12-18, GA 36주 1일, EFW 2854g, BPD 94.9mm, AC 306.6mm, Fetal HR 159bpm을 읽었어요. FL은 사진에 없어 비워 두었어요.",
         "bars": [],
         "check_points": ["수치는 담당 산부인과 선생님 안내를 기준으로 해 주세요."],
-        "suggested_memo": "초음파: 36주 1일 · EFW 2854g · BPD 94.9mm · AC 306.6mm · FHR 159bpm",
+        "suggested_memo": "초음파(2026-12-18): 36주 1일 · EFW 2854g · BPD 94.9mm · AC 306.6mm · FHR 159bpm",
         "flags": [{"level": "info", "label": "일부 수치를 읽었어요", "detail": "FL은 사진에 없어 비워 두었어요."}],
         "confidence": "high",
+        "exam_date": "2026-12-18",
         "ga_weeks": 36,
         "ga_days": 1,
+        "ultrasound_edd": "2027-01-14",
         "bpd_mm": 94.9,
         "ac_mm": 306.6,
         "fl_mm": None,
         "efw_g": 2854,
         "fetal_hr_bpm": 159,
-        "extracted_text": "BPD 9.49cm AC 30.66cm EFW1 2854g Fetal HR 159 bpm",
+        "extracted_text": "2026-12-18 10:55:56AM BPD 9.49cm GA 38w5d±22d 2026-12-27 AC 30.66cm GA 34w4d±21d 2027-01-25 EFW1 2854g GA 36w1d 2027-01-14 Fetal HR 159 bpm",
     }
     raw.update(over)
     return raw
@@ -201,6 +207,36 @@ class PromptAndRequestTests(unittest.TestCase):
         self.assertIn('"fetal_hr_bpm": null', analyze.build_system_prompt("feed"))
         self.assertIn("Fetal HR", analyze.build_user_prompt("ultrasound"))
 
+    def test_ultrasound_prompt_reads_exam_date_and_ultrasound_edd(self):
+        p = analyze.build_system_prompt("ultrasound")
+        for token in ("exam_date", "ultrasound_edd", "촬영 날짜", "예상 출산일", "YYYY-MM-DD",
+                      "생년월일", "±", "extracted_text", "EFW"):
+            self.assertIn(token, p, msg=token)
+        # 측정 항목별 GA가 여러 개면 최종(종합) GA를 고르라고 안내한다
+        self.assertIn("종합", p)
+        self.assertIn("계산해서 지어내지 않는다", p)
+        # 공통 출력 JSON 형식에도 날짜 필드가 있다
+        self.assertIn('"exam_date": null', analyze.build_system_prompt("feed"))
+        self.assertIn('"ultrasound_edd": null', analyze.build_system_prompt("feed"))
+        # 타 카테고리 프롬프트는 날짜 필드를 강제 null로 지시한다
+        for cat in ("feed", "diaper", "skin", "sleep"):
+            cp = analyze.build_system_prompt(cat)
+            self.assertIn("exam_date", cp, msg=cat)
+            self.assertIn("ultrasound_edd", cp, msg=cat)
+        self.assertIn("촬영 날짜", analyze.build_user_prompt("ultrasound"))
+        self.assertIn("예상 출산일", analyze.build_user_prompt("ultrasound"))
+
+    def test_ultrasound_schema_has_date_fields(self):
+        props = analyze.build_response_schema("ultrasound")["properties"]
+        for key in ("exam_date", "ultrasound_edd"):
+            self.assertEqual(props[key], {"type": "STRING", "nullable": True}, msg=key)
+        # 날짜 필드는 기존 수치 필드와 별개로 존재한다
+        self.assertEqual(props["ga_weeks"], {"type": "INTEGER", "nullable": True})
+        for cat in ("feed", "diaper", "skin", "sleep"):
+            other = analyze.build_response_schema(cat)["properties"]
+            self.assertNotIn("exam_date", other, msg=cat)
+            self.assertNotIn("ultrasound_edd", other, msg=cat)
+
     def test_feed_prompt_forbids_ml_estimation(self):
         p = analyze.build_system_prompt("feed")
         self.assertIn("ml", p)
@@ -237,8 +273,11 @@ class PromptAndRequestTests(unittest.TestCase):
         self.assertEqual(gc["responseSchema"]["type"], "OBJECT")
         props = gc["responseSchema"]["properties"]
         for key in ("summary", "bars", "check_points", "suggested_memo", "flags", "confidence",
-                    "ga_weeks", "ga_days", "bpd_mm", "ac_mm", "fl_mm", "efw_g", "fetal_hr_bpm"):
+                    "exam_date", "ga_weeks", "ga_days", "ultrasound_edd",
+                    "bpd_mm", "ac_mm", "fl_mm", "efw_g", "fetal_hr_bpm"):
             self.assertIn(key, props)
+        self.assertEqual(props["exam_date"], {"type": "STRING", "nullable": True})
+        self.assertEqual(props["ultrasound_edd"], {"type": "STRING", "nullable": True})
         self.assertTrue(props["bpd_mm"].get("nullable"))
         self.assertEqual(props["fetal_hr_bpm"], {"type": "INTEGER", "nullable": True})
         self.assertEqual(gc["thinkingConfig"], {"thinkingBudget": 0})
@@ -290,7 +329,9 @@ class NormalizeTests(unittest.TestCase):
         self.assertEqual(out["confidence"], "high")
         self.assertEqual(out["bars"], [])
         self.assertEqual(out["suggested_memo"], "초음파: 36주 5일 · EFW 2850g · BPD 91.2mm")
-        self.assertEqual(out["extracted_text"], "GA 36w5d EFW 2850g BPD 91.2mm")
+        self.assertEqual(out["extracted_text"], "2026-12-18 10:55:56AM GA 36w5d 2027-01-10 EFW 2850g BPD 91.2mm")
+        self.assertEqual(out["exam_date"], "2026-12-18")
+        self.assertEqual(out["ultrasound_edd"], "2027-01-10")
         self.assertIn("산부인과", out["check_points"][0])
 
     def test_ultrasound_nulls_are_never_invented(self):
@@ -364,6 +405,58 @@ class NormalizeTests(unittest.TestCase):
         self.assertEqual(out["bars"], [])
         self.assertEqual(out["flags"][0]["level"], "notice")
 
+    def test_exam_date_and_ultrasound_edd_normalization(self):
+        out = analyze.normalize_gemini_result("ultrasound", us_raw())
+        self.assertEqual(out["exam_date"], "2026-12-18")
+        self.assertEqual(out["ultrasound_edd"], "2027-01-10")
+        # 공백은 다듬어 받아들인다
+        o = analyze.normalize_gemini_result("ultrasound", us_raw(exam_date=" 2026-12-18 "))
+        self.assertEqual(o["exam_date"], "2026-12-18")
+
+    def test_invalid_dates_become_null(self):
+        bad_values = (
+            "2026-13-01",       # 없는 달
+            "2026-02-30",       # 없는 날
+            "2026-2-3",         # 자리수 부족
+            "18/12/2026",       # 다른 형식
+            "2026.12.18",       # 다른 형식
+            "2026-12-18 10:55", # 시각이 붙음
+            "1998-12-24",       # 환자 생년월일(촬영일이 아님)
+            "", "   ", None, 20261218, "abc",
+        )
+        for bad in bad_values:
+            out = analyze.normalize_gemini_result("ultrasound", us_raw(exam_date=bad, ultrasound_edd=bad))
+            self.assertIsNone(out["exam_date"], msg=repr(bad))
+            self.assertIsNone(out["ultrasound_edd"], msg=repr(bad))
+        # 잘못된 날짜 하나만 있어도 다른 필드는 그대로 남는다
+        out = analyze.normalize_gemini_result("ultrasound", us_raw(ultrasound_edd="2026-02-30"))
+        self.assertEqual(out["exam_date"], "2026-12-18")
+        self.assertIsNone(out["ultrasound_edd"])
+        self.assertEqual(out["ga_weeks"], 36)
+
+    def test_other_categories_force_dates_null(self):
+        raw = us_raw(category="feed")
+        for cat in ("feed", "diaper", "skin", "sleep"):
+            out = analyze.normalize_gemini_result(cat, raw)
+            self.assertIsNone(out["exam_date"], msg=cat)
+            self.assertIsNone(out["ultrasound_edd"], msg=cat)
+            self.assertIsNone(out["ga_weeks"], msg=cat)
+
+    def test_compute_ga_from_exam_matches_expected_values(self):
+        # IMG_2425: 2026-12-18 촬영 · 기준 EDD 2027-01-10 → 23일 남음 → 280 - 23 = 257일 = 36주 5일
+        ga = analyze.compute_ga_from_exam("2026-12-18", "2027-01-10")
+        self.assertEqual((ga["weeks"], ga["days"], ga["total_days"], ga["label"]), (36, 5, 257, "36주 5일"))
+        # 촬영일이 EDD 당일이면 40주 0일
+        self.assertEqual(analyze.compute_ga_from_exam("2027-01-10", "2027-01-10")["label"], "40주 0일")
+        # 280일 전이면 0주 0일
+        self.assertEqual(analyze.compute_ga_from_exam("2026-04-05", "2027-01-10")["label"], "0주 0일")
+        # 주/일 경계: 2027-01-03 → 7일 전 → 273일 = 39주 0일
+        self.assertEqual(analyze.compute_ga_from_exam("2027-01-03", "2027-01-10")["label"], "39주 0일")
+        # 잘못된 입력이나 범위 밖은 None
+        for e, b in ((None, "2027-01-10"), ("2026-12-18", None), ("2026-02-30", "2027-01-10"),
+                     ("18/12/2026", "2027-01-10"), ("2027-03-10", "2027-01-10"), ("2026-01-01", "2027-01-10")):
+            self.assertIsNone(analyze.compute_ga_from_exam(e, b), msg=repr((e, b)))
+
     def test_other_categories_force_measurements_null(self):
         raw = {
             "summary": "기저귀 가운데가 황금빛이에요.",
@@ -374,10 +467,11 @@ class NormalizeTests(unittest.TestCase):
             "flags": [{"level": "info", "label": "황금변으로 보여요", "detail": "흔한 색이에요"}],
             "confidence": "medium",
             "ga_weeks": 30, "ga_days": 1, "bpd_mm": 80, "ac_mm": 250, "fl_mm": 60, "efw_g": 1500, "fetal_hr_bpm": 159,
+            "exam_date": "2026-12-18", "ultrasound_edd": "2027-01-14",
             "extracted_text": "should be dropped",
         }
         out = analyze.normalize_gemini_result("diaper", raw)
-        for field in ("ga_weeks", "ga_days", "bpd_mm", "ac_mm", "fl_mm", "efw_g", "fetal_hr_bpm"):
+        for field in ("exam_date", "ultrasound_edd", "ga_weeks", "ga_days", "bpd_mm", "ac_mm", "fl_mm", "efw_g", "fetal_hr_bpm"):
             self.assertIsNone(out[field], msg=field)
         self.assertEqual(out["extracted_text"], "")
         # 퍼센트(60, 40)는 0~1로 바뀌어 합이 1
@@ -524,9 +618,16 @@ class GeminiCallTests(unittest.TestCase):
         raw = img2425_raw()
         fake = FakePost(gemini_ok(json.dumps(raw, ensure_ascii=False)))
         out = analyze.call_gemini("ultrasound", "AAAA", "image/jpeg", "secret-img-key", "gemini-2.5-flash", http_post=fake)
-        # IMG_2425 확인값: BPD 94.9, AC 306.6, FL null, EFW 2854, GA 36·1, Fetal HR 159
+        # IMG_2425 확인값: 촬영일 2026-12-18, BPD 94.9, AC 306.6, FL null, EFW 2854, GA 36·1, 예상 출산일 2027-01-14, Fetal HR 159
+        self.assertEqual(out["exam_date"], "2026-12-18")
+        self.assertEqual(out["ultrasound_edd"], "2027-01-14")
         self.assertEqual(out["ga_weeks"], 36)
         self.assertEqual(out["ga_days"], 1)
+        # 촬영일(2026-12-18)과 나은님 기준 EDD(2027-01-10)로 계산한 실제 주수는 36주 5일
+        actual = analyze.compute_ga_from_exam(out["exam_date"], "2027-01-10")
+        self.assertEqual((actual["weeks"], actual["days"], actual["label"]), (36, 5, "36주 5일"))
+        # 사진에 적힌 예상 주수(36주 1일)와 실제 주수(36주 5일)는 서로 다른 값으로 분리되어 있다
+        self.assertNotEqual((actual["weeks"], actual["days"]), (out["ga_weeks"], out["ga_days"]))
         self.assertEqual(out["bpd_mm"], 94.9)
         self.assertEqual(out["ac_mm"], 306.6)
         self.assertIsNone(out["fl_mm"])
@@ -534,13 +635,18 @@ class GeminiCallTests(unittest.TestCase):
         self.assertEqual(out["fetal_hr_bpm"], 159)
         self.assertIsInstance(out["fetal_hr_bpm"], int)
         self.assertEqual(out["bars"], [])
-        # 요청 위생: 키는 헤더에만, 스키마·프롬프트에 fetal_hr_bpm 포함
+        # 요청 위생: 키는 헤더에만, 스키마·프롬프트에 날짜 필드 포함
         call = fake.calls[0]
         self.assertEqual(call["headers"]["x-goog-api-key"], "secret-img-key")
         self.assertNotIn("secret-img-key", call["url"])
         schema_props = call["json"]["generationConfig"]["responseSchema"]["properties"]
         self.assertEqual(schema_props["fetal_hr_bpm"], {"type": "INTEGER", "nullable": True})
-        self.assertIn("Fetal HR", call["json"]["systemInstruction"]["parts"][0]["text"])
+        self.assertEqual(schema_props["exam_date"], {"type": "STRING", "nullable": True})
+        self.assertEqual(schema_props["ultrasound_edd"], {"type": "STRING", "nullable": True})
+        sys_prompt = call["json"]["systemInstruction"]["parts"][0]["text"]
+        self.assertIn("Fetal HR", sys_prompt)
+        self.assertIn("exam_date", sys_prompt)
+        self.assertIn("ultrasound_edd", sys_prompt)
         self.assertNotIn("secret-img-key", json.dumps(out, ensure_ascii=False))
 
     def test_img2425_mock_roundtrip_via_analyze_payload_and_route(self):
@@ -550,8 +656,8 @@ class GeminiCallTests(unittest.TestCase):
             api_key="img-key-555", http_post=fake,
         )
         self.assertEqual(
-            (out["ga_weeks"], out["ga_days"], out["bpd_mm"], out["ac_mm"], out["fl_mm"], out["efw_g"], out["fetal_hr_bpm"]),
-            (36, 1, 94.9, 306.6, None, 2854, 159),
+            (out["exam_date"], out["ultrasound_edd"], out["ga_weeks"], out["ga_days"], out["bpd_mm"], out["ac_mm"], out["fl_mm"], out["efw_g"], out["fetal_hr_bpm"]),
+            ("2026-12-18", "2027-01-14", 36, 1, 94.9, 306.6, None, 2854, 159),
         )
         self.assertNotIn("img-key-555", json.dumps(out, ensure_ascii=False))
 
@@ -563,6 +669,10 @@ class GeminiCallTests(unittest.TestCase):
         self.assertEqual(res.status_code, 200)
         data = res.get_json()
         self.assertEqual(data["fetal_hr_bpm"], 159)
+        self.assertEqual(data["exam_date"], "2026-12-18")
+        self.assertEqual(data["ultrasound_edd"], "2027-01-14")
+        self.assertEqual(data["ga_weeks"], 36)
+        self.assertEqual(data["ga_days"], 1)
         self.assertEqual(data["bpd_mm"], 94.9)
         self.assertEqual(data["ac_mm"], 306.6)
         self.assertIsNone(data["fl_mm"])
@@ -1018,6 +1128,46 @@ class StaticBundleTests(unittest.TestCase):
         self.assertIn("EFW·심박수", self.html_text)
         self.assertIn("EFW·심박수", self.script_text)
 
+    def test_exam_date_and_actual_ga_ui_separation(self):
+        # 기준 출산예정일(내 EDD): localStorage에 저장하는 입력칸 — 나은님 EDD를 하드코딩하지 않는다
+        self.assertNotIn("2027-01-10", self.html_text)
+        self.assertIn('LS_EDD_KEY = "bvweb.edd"', self.script_text)
+        self.assertIn("localStorage.setItem(LS_EDD_KEY", self.script_text)
+        for fid in ("baseEdd", "baseEddInline", "baseEddStatus", "examDate", "examDateBadge",
+                    "examGaCalc", "examGaNeed", "usEdd", "usEddBadge", "recTimeHint"):
+            self.assertEqual(len(self.tree.xpath("//*[@id='%s']" % fid)), 1, msg=fid)
+        for fid in ("baseEdd", "baseEddInline", "examDate", "usEdd"):
+            self.assertEqual(self.tree.xpath("//input[@id='%s']/@type" % fid), ["date"], msg=fid)
+        # 두 갈래를 화면에서 명확히 분리: ① 촬영일 기준 실제 주수 / ② 초음파 사진에 표시된 예상값
+        for phrase in ("촬영 날짜", "기준 출산예정일", "예상 주수 (GA)", "예상 출산일 (EDD)",
+                       "촬영일 기준 실제 주수", "초음파 사진에 표시된 예상값", "촬영일 기준 주수"):
+            self.assertIn(phrase, self.html_text, msg=phrase)
+        for token in ("computeGaFromExam", "280 - diff", "getBaseEdd", "saveBaseEdd", "updateExamGaUI",
+                      "exam_date", "ultrasound_edd", "actual_ga_weeks", "actual_ga_days", "exam_ga_label",
+                      "base_edd", "recordActualGa", "gaPairText", "isValidYmd"):
+            self.assertIn(token, self.script_text, msg=token)
+        # 저장 레코드에 촬영일·실제 주수·예상 주수·예상 출산일이 구분되어 들어간다
+        for token in ("exam_date: us.exam_date", "actual_ga_weeks: actualGa ? actualGa.weeks : null",
+                      "actual_ga_days: actualGa ? actualGa.days : null",
+                      "ga_weeks: us.ga_weeks", "ga_days: us.ga_days", "ultrasound_edd: us.ultrasound_edd",
+                      "us.exam_date = checked.exam_date", "us.ultrasound_edd = checked.ultrasound_edd"):
+            self.assertIn(token, self.script_text, msg=token)
+        # CSV 내보내기 열과 행
+        cols_m = re.search(r"var CSV_COLS = \[([^\]]+)\];", self.script_text)
+        self.assertIsNotNone(cols_m)
+        for col in ('"exam_date"', '"actual_ga_weeks"', '"actual_ga_days"', '"exam_ga_label"', '"ultrasound_edd"'):
+            self.assertIn(col, cols_m.group(1), msg=col)
+        self.assertLess(cols_m.group(1).index('"exam_date"'), cols_m.group(1).index('"ga_weeks"'))
+        self.assertLess(cols_m.group(1).index('"ga_days"'), cols_m.group(1).index('"ultrasound_edd"'))
+        row_m = re.search(r"r\.feed_ml[^\n]*r\.efw_g[^\n]*", self.script_text)
+        self.assertIsNotNone(row_m)
+        for tok in ("r.exam_date", "r.actual_ga_weeks", "r.actual_ga_days", "r.exam_ga_label", "r.ultrasound_edd"):
+            self.assertIn(tok, row_m.group(0), msg=tok)
+        # AI 판독 결과 자동 채움 대상에 날짜 입력칸 포함
+        self.assertIn('{ key: "exam_date", id: "examDate", badge: "examDateBadge", name: "촬영 날짜" }', self.script_text)
+        self.assertIn('{ key: "ultrasound_edd", id: "usEdd", badge: "usEddBadge", name: "예상 출산일(EDD)" }', self.script_text)
+        self.assertIn("US_ALL_INPUTS", self.script_text)
+
     def test_ultrasound_badge_and_empty_measure_text(self):
         badge = self.tree.xpath("//*[@id='ultrasoundBadge']")
         self.assertEqual(len(badge), 1)
@@ -1137,6 +1287,34 @@ class HelperScriptTests(unittest.TestCase):
         self.assertNotRegex(src, "AI" + "za[0-9A-Za-z_-]{20,}")
         # 키를 출력하는 코드가 없다
         self.assertNotRegex(src, r"print\([^)]*key")
+
+    def test_helper_help_mentions_base_edd(self):
+        res = self._run(["--help"])
+        self.assertEqual(res.returncode, 0, msg=res.stderr)
+        self.assertIn("--base-edd", res.stdout)
+        self.assertIn("촬영일 기준 실제 주수", res.stdout)
+
+    def test_helper_base_edd_calculation_and_summary_output(self):
+        helper = _load_module("bvweb_helper_ga", HELPER_PATH)
+        res = analyze.normalize_gemini_result("ultrasound", img2425_raw())
+        res.update({"category": "ultrasound", "category_label": "초음파/검진",
+                    "engine": {"model": "gemini-3.5-flash-lite"}, "disclaimer": "참고용"})
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            helper.print_summary(res, 1.2, {"bytes": 12345}, base_edd="2027-01-10")
+        out = buf.getvalue()
+        for token in ("촬영 날짜 (exam_date): 2026-12-18", "예상 주수 (GA): 36주 1일",
+                      "예상 출산일 (EDD): 2027-01-14", "36주 5일째 촬영", "기준 출산예정일 2027-01-10",
+                      "① 촬영일 기준 실제 주수", "② 초음파 사진에 표시된 예상값"):
+            self.assertIn(token, out, msg=token)
+        # 계산 로직은 analyze.compute_ga_from_exam 과 같은 값을 낸다
+        ga = analyze.compute_ga_from_exam(res["exam_date"], "2027-01-10")
+        self.assertEqual((ga["weeks"], ga["days"]), (36, 5))
+        # base_edd 없이 부르면 안내만 나오고 그대로 동작한다
+        buf2 = io.StringIO()
+        with contextlib.redirect_stdout(buf2):
+            helper.print_summary(res, 1.2, {"bytes": 1})
+        self.assertIn("--base-edd", buf2.getvalue())
 
     def test_helper_help(self):
         res = self._run(["--help"])
